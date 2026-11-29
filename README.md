@@ -105,6 +105,10 @@ bash install/install.sh --cli-only
 
   * **TRAE CN 注意**：TRAE 不支持 CLI Hook，靠项目里的 `.trae/rules/project_rules.md` + `skein-cli` 正常读写同一套任务锚点与档案。
 
+若某工作区在 Windows 上遇到 hook 事件积压，可在其 `AGENTS.local.md` 中添加 `recover_on_resume: true`。默认只查询近期记录。开启后，每次接手会尝试一次 ai-memory 的全局补送，等待 3 秒，另留 1 秒强制停止宽限。GNU `timeout`（macOS 可用 `gtimeout`）缺失时跳过补送并提示。恢复不完整时仍可读取本地锚点和 Git 现场。`recent --json` 返回零条时自动尝试已安装的 `cass`。
+
+在非 Git 多仓根目录运行 `skein-cli resume` 会从登记子仓和 Git 注册的 worktree 中定位活跃任务。匹配一项时进入对应现场，匹配多项时仅列候选，选择后用 `skein-cli resume --id <ID>` 接手。已关闭的 ID 保留给原归档，新任务使用新 ID。
+
 ### 档三：按需选装（用不到就别装）
 
 * [**kanban-md**](https://github.com/antopolskiy/kanban-md)：只有需要**两个 AI 并行认领任务**时才装，单文件纯 Markdown 看板，输出极省 token。

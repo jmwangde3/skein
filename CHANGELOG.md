@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.0.9 (2026-11-29)
+
+- 接手自动补送改为工作区可选并限时。按 `recent --json` 的数组判空，补送未完成时提示记录可能滞后。
+- 多仓根目录支持跨登记子仓和 linked worktree 的候选选择与接手。归档 ID 防覆盖，锚点时效优先读取 `updated_at`。
+- 已建工作区沿用路由数据目录，显式目录冲突时在写入前停止。
+
 ## v2.0.8 (2026-11-29 · resume 前自动冲刷 hook spool)
 
 - `cmd_resume` 在读取 `ai-memory recent` 之前执行一次 `ai-memory recover`（失败静默），把客户端 hook 积压的本地 spool 刷进 server。

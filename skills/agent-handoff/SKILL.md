@@ -25,7 +25,7 @@ description: 跨 Agent 接手、返场（A→B→A）或冷启动上手时加载
      - 若仅是 A 的窗口开着但无后台写入 → **直接接手**，不要求用户关闭 A。
    - **任务定位判定**：
      - `TASK_ANCHOR: SINGLE`（唯一未完任务）→ **直接恢复**，不要多问一句。
-     - `TASK_ANCHOR: MULTIPLE`（多个未完任务）→ **列出清单请用户选择**，禁止猜测。
+     - `TASK_ANCHOR: MULTIPLE`（多个未完任务）→ **列出清单请用户选择**，选定后执行 `skein-cli resume --id <ID>`。
      - `TASK_ANCHOR: NONE`（A 未留锚点即中断）→ 结合当前子项目最小档案 + Git 现场 + `ai-memory` 摘要（必要时仅重查中断前一小段未成结论的探索）重建现状。
 
 若简报提示约束、决定、排除项或假设被省略，且可能影响下一步，按任务运行 `skein-cli resume --id <ID> --full`。

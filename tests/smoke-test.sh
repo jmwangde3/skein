@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Skein v2.0.7 自动化冒烟测试（覆盖接手包完整性、老库收编、ai-memory 正常/失败显错与 BOM 校验）
+# Skein 自动化冒烟测试（覆盖接手包完整性、老库收编、ai-memory 正常/失败显错与 BOM 校验）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,8 +12,9 @@ trap 'rm -rf "$TMP"' EXIT
 
 # Use local fixtures even when the workstation has a running capture service.
 mkdir -p "$TMP/mockbin"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/mockbin/ai-memory"
-chmod +x "$TMP/mockbin/ai-memory"
+printf '#!/usr/bin/env bash\nprintf "[]\\n"\n' > "$TMP/mockbin/ai-memory"
+printf '#!/usr/bin/env bash\nprintf "[]\\n"\n' > "$TMP/mockbin/cass"
+chmod +x "$TMP/mockbin/ai-memory" "$TMP/mockbin/cass"
 export PATH="$TMP/mockbin:$PATH"
 
 PASS=0
@@ -96,6 +97,11 @@ EOF
 (cd "$WS/sub-alpha" && "$CLI" check --strict >/dev/null)
 ok "check --strict 正确拦截缺档案并在补齐 READY 档案后通过"
 
+# With no task selected yet, retain the workspace inventory without opening all briefs.
+overview="$(cd "$WS" && "$CLI" resume)"
+grep -qF 'PROJECT_BRIEF: WORKSPACE_ROOT' <<< "$overview" && grep -qF 'sub-alpha | ' <<< "$overview" || fail "空工作区遗漏已登记子仓"
+grep -qF 'TASK_ANCHOR: NONE' <<< "$overview" || fail "空工作区应无锚点"
+
 # 5. 写前最小留痕 mark + 语义锚点 note + resume 含完整 PROJECT_BRIEF
 (cd "$WS/sub-alpha" && "$CLI" mark --id "t-001" --goal "实现登录校验" --constraint "不引入新依赖" --next "写单测") >/dev/null
 (cd "$WS/sub-alpha" && "$CLI" note --id "t-001" --type excluded "排除 JWT 方案：本地 CLI 无需无状态令牌") >/dev/null
@@ -122,7 +128,7 @@ mkdir -p "$MOCKBIN"
 cat > "$MOCKBIN/ai-memory" <<'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "recent" ]; then
-  echo "sessions/mock-001.md  2026-11-28T01:00:00Z"
+  [ "${2:-}" != "--json" ] || echo '[{"path":"sessions/mock-001.md","title":"sample","snippet":"done","updated_at":"2026-11-28T01:00:00Z"}]'
   exit 0
 fi
 echo "unexpected args: $*" >&2
@@ -174,13 +180,25 @@ grep -q 'resume --full' <<< "$compact" || fail "摘要未提示截断"
 res2="$(cd "$WS/sub-alpha" && "$CLI" resume)"
 echo "$res2" | grep -q "TASK_ANCHOR: MULTIPLE (2" || fail "多任务歧义未触发提示"
 grep -q 't-001 | 只检查登录校验' <<< "$res2" || fail "候选列表使用了旧目标"
+if grep -qE 'PROJECT_BRIEF \(|EXTERNAL_CAPTURE' <<< "$res2"; then fail "多任务未选择时加载了正文"; fi
 ok "多任务歧义拦截通过"
 
 # 8. 关闭任务后回到单任务
 (cd "$WS/sub-alpha" && "$CLI" close "t-002") >/dev/null
 res3="$(cd "$WS/sub-alpha" && "$CLI" resume)"
 echo "$res3" | grep -q "TASK_ANCHOR: SINGLE (t-001)" || fail "关闭任务后未回归单任务"
-ok "任务归档与状态回归通过"
+archived="$DATA/测试工作区/checkpoints/done/t-002.md"
+active="$DATA/测试工作区/checkpoints/t-002.md"
+cp "$archived" "$TMP/original-archive"
+if (cd "$WS/sub-alpha" && "$CLI" mark --id t-002 --goal "新任务" >/dev/null 2>&1); then fail "复用了已归档 ID"; fi
+[ ! -e "$active" ] || fail "创建失败却留下了活跃锚点"
+# Model an old installation that already has both records.
+sed -e 's/^status: CLOSED/status: ACTIVE/' -e 's/重构日志格式/另一目标/' "$archived" > "$active"
+cp "$active" "$TMP/original-active"
+if (cd "$WS/sub-alpha" && "$CLI" close t-002 >/dev/null 2>&1); then fail "close 覆盖了旧归档"; fi
+cmp "$archived" "$TMP/original-archive" && cmp "$active" "$TMP/original-active" || fail "冲突时内容改变"
+rm "$active"
+ok "归档 ID 禁止复用，冲突时保留两份原文"
 
 # A finished write must not trigger the "wait or terminate" gate.
 echo "finished" > "$WS/sub-alpha/bg_test.log"
@@ -219,6 +237,14 @@ for packet in "$wa" "$wb"; do
 done
 grep -q '模块 A' <<< "$wa" && grep -q '模块 B' <<< "$wb" || fail "worktree 任务不匹配"
 if grep -q '模块 B' <<< "$wa" || grep -q '模块 A' <<< "$wb"; then fail "worktree 串任务"; fi
+root_tasks="$(cd "$WS" && "$CLI" resume)"
+grep -q 'TASK_ANCHOR: MULTIPLE' <<< "$root_tasks" || fail "根目录未发现多任务"
+grep -qF '模块 A' <<< "$root_tasks" && grep -qF '模块 B' <<< "$root_tasks" || fail "候选遗漏外部 worktree"
+if grep -qE 'PROJECT_BRIEF \(|EXTERNAL_CAPTURE' <<< "$root_tasks"; then fail "选任务前载入了其他正文"; fi
+wt_id="${wt_out##* task_id=}"
+picked="$(cd "$WS" && "$CLI" resume --id "$wt_id" --full)"
+grep -qF "TASK_ANCHOR: SINGLE ($wt_id)" <<< "$picked" && grep -qF 'branch: feat/mod-a' <<< "$picked" || fail "选中任务后未恢复正确工作树"
+ok "多仓根按 Git 注册的 worktree 列候选和按 ID 接手"
 lock="$(git -C "$wt_dir" rev-parse --path-format=absolute --git-path index.lock)"
 touch "$lock"
 locked="$(cd "$wt_dir" && "$CLI" resume)"
@@ -226,7 +252,11 @@ other="$(cd "$wt_dir2" && "$CLI" resume)"
 rm -f "$lock"
 grep -q 'GIT_INDEX_LOCK:' <<< "$locked" || fail "漏检 linked worktree 的锁"
 if grep -q 'GIT_INDEX_LOCK:' <<< "$other"; then fail "误报其他工作树的锁"; fi
+(cd "$wt_dir2" && "$CLI" close "${wt_out2##* task_id=}") >/dev/null
 (cd "$WS/sub-alpha" && "$CLI" wt-clean "mod-b") >/dev/null
+git -C "$WS/sub-alpha" branch -d feat/mod-b >/dev/null
+if (cd "$WS/sub-alpha" && "$CLI" wt-add mod-b >/dev/null 2>&1); then fail "归档任务名创建了无法打结的工作树"; fi
+[ ! -d "$wt_dir2" ] || fail "归档 ID 冲突留下了工作树"
 ok "独立 worktree 各自恢复，读取原项目档案并区分真实索引锁"
 echo "dirty" > "$wt_dir/uncommitted.txt"
 if (cd "$WS/sub-alpha" && "$CLI" wt-clean "mod-a" >/dev/null 2>&1); then
@@ -252,25 +282,48 @@ ok "无个人硬编码路径与过时规则残留"
 OLD_HOME="$HOME"
 export HOME="$TMP/fake_home"
 mkdir -p "$HOME"
-(cd "$WS" && "$CLI" init --adopt-existing >/dev/null)
+(cd "$WS" && SKEIN_DATA_HOME="$TMP/wrong-default" "$CLI" init --adopt-existing >/dev/null)
+[ ! -e "$TMP/wrong-default" ] || fail "环境变量覆盖已有路由"
+if (cd "$WS" && "$CLI" init --adopt-existing --data "$TMP/explicit-conflict" >/dev/null 2>&1); then
+  fail "显式冲突没有报错"
+fi
+[ ! -e "$TMP/explicit-conflict" ] || fail "冲突检查前已经写入"
+(cd "$WS" && "$CLI" init --adopt-existing --data "$DATA" >/dev/null)
 if [ -d "$HOME/skein-data" ]; then fail "init --adopt-existing 无视路由另建了默认库"; fi
 export HOME="$OLD_HOME"
 ok "已有路由不传 --data 时 init --adopt-existing 沿用原 data_dir 不建双库"
 
 # 18. 非 Git 多仓工作区根自动汇总子仓状态并列出已有子项目档案
 res_root="$(cd "$WS" && "$CLI" resume)"
-grep -q 'PROJECT_BRIEF: WORKSPACE_ROOT' <<< "$res_root" || fail "工作区根未列出已有子项目档案"
-grep -q 'sub-alpha.md' <<< "$res_root" || fail "工作区根未发现 sub-alpha.md 档案"
-grep -q 'sub-alpha | ' <<< "$res_root" || fail "工作区根未自动汇总子仓 Git 状态"
-ok "非 Git 多仓工作区根自动汇总子仓状态并展示子项目档案清单"
+grep -q 'TASK_ANCHOR: SINGLE (t-001)' <<< "$res_root" || fail "根目录未直接恢复唯一任务"
+grep -q 'PROJECT_BRIEF (' <<< "$res_root" && grep -q 'sub-alpha.md' <<< "$res_root" || fail "未加载选中子仓的档案"
+if grep -q 'PROJECT_BRIEF: WORKSPACE_ROOT' <<< "$res_root"; then fail "接手停在根目录"; fi
+(cd "$WS" && "$CLI" mark --id root-task --goal "工作区级任务" --next "核对路由") >/dev/null
+root_choice="$(cd "$WS" && "$CLI" resume)"
+grep -qF '工作区级任务' <<< "$root_choice" && grep -qF 't-001' <<< "$root_choice" || fail "工作区与子仓任务没有共同列出"
+picked_root="$(cd "$WS" && "$CLI" resume --id root-task)"
+grep -qF 'TASK_ANCHOR: SINGLE (root-task)' <<< "$picked_root" || fail "不能选择工作区自身的任务"
+(cd "$WS" && "$CLI" close root-task) >/dev/null
+ok "非 Git 多仓根目录直接进入唯一任务"
 
-# 19. 锚点显示 updated_at 与 note 时间戳，超 30 分钟输出 [STALE_ANCHOR]
-touch -d '2 hours ago' "$DATA/测试工作区/checkpoints/t-001.md" 2>/dev/null || python3 -c "import os,time; t=time.time()-7200; os.utime('$DATA/测试工作区/checkpoints/t-001.md',(t,t))"
+# An old semantic timestamp survives a fresh copy and a fresh timestamp survives an old mtime.
+anchor="$DATA/测试工作区/checkpoints/t-001.md"
+cp "$anchor" "$TMP/anchor-before-age"
+sed 's/^updated_at:.*/updated_at: 2000-01-01T10:00:00+0900/' "$TMP/anchor-before-age" > "$anchor"
 res_stale="$(cd "$WS/sub-alpha" && "$CLI" resume)"
 grep -q 'updated_at:' <<< "$res_stale" || fail "resume 未输出 updated_at"
 grep -q '\[STALE_ANCHOR\]' <<< "$res_stale" || fail "超 30 分钟锚点未输出 [STALE_ANCHOR]"
 grep -qE '\[[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}\]' <<< "$res_stale" || fail "简报丢弃了 note 时间戳"
-ok "锚点时效提示（updated_at + [STALE_ANCHOR] + note 时间戳）通过"
+cp "$TMP/anchor-before-age" "$anchor"
+touch -t 200001010000 "$anchor"
+fresh="$(cd "$WS/sub-alpha" && "$CLI" resume)"
+if grep -qF '[STALE_ANCHOR]' <<< "$fresh"; then fail "新锚点被旧 mtime 误判"; fi
+sed 's/^updated_at:.*/updated_at: legacy-unknown/' "$TMP/anchor-before-age" > "$anchor"
+touch -t 200001010000 "$anchor"
+legacy_age="$(cd "$WS/sub-alpha" && "$CLI" resume)"
+grep -qF '[STALE_ANCHOR]' <<< "$legacy_age" || fail "旧格式未回退到 mtime"
+cp "$TMP/anchor-before-age" "$anchor"
+ok "锚点按 updated_at 判断时效，旧格式回退到 mtime"
 
 # 20. 可选 probe_cmd 与 ai-memory 404 时自动降级 cass sessions
 printf '\nprobe_cmd: echo "PROBE_OK chrome=0"\n' >> "$WS/AGENTS.local.md"
@@ -291,6 +344,50 @@ grep -q 'EXTERNAL_CAPTURE_FALLBACK: cass' <<< "$res_fb" || fail "ai-memory 404 �
 grep -q 'cass-001' <<< "$res_fb" || fail "cass sessions 输出缺失"
 ok "可选项目探针 probe_cmd 与 ai-memory 404 自动降级 cass 通过"
 
+# Successful calls may emit logs on stderr, including when the JSON array is empty.
+cat > "$TMP/mockbin/ai-memory" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+  recent)
+    [ "$2" = --json ] || exit 7
+    echo 'INFO fixture log' >&2
+    printf '%s\n' "$FIXTURE_RECENT" ;;
+  recover)
+    [ "$2" = --json ] || exit 8
+    echo called >> "$FIXTURE_CALLS"
+    case "$FIXTURE_RECOVER" in
+      slow) sleep 12; touch "$FIXTURE_CALLS.finished"; echo '{}' ;;
+      fail) exit 9 ;;
+      offline) echo '{"reachable":false}' ;;
+      ok) echo '{"reachable":true,"spool_lock_busy":false,"spool_incomplete":false,"spool":{"remaining":0,"dropped":0},"journal_remaining":0}' ;;
+    esac ;;
+esac
+EOF
+export FIXTURE_CALLS="$TMP/recover-calls" FIXTURE_RECENT='[]' FIXTURE_RECOVER=ok
+empty="$(cd "$WS/sub-alpha" && "$CLI" resume)"
+grep -qF 'cass-001' <<< "$empty" || fail "空 JSON 数组未降级"
+[ ! -e "$FIXTURE_CALLS" ] || fail "默认调用了全局 recover"
+export FIXTURE_RECENT='[{"path":"fresh.md","title":"最新","snippet":"证据","updated_at":"2026-11-28"}]'
+hit="$(cd "$WS/sub-alpha" && "$CLI" resume)"
+grep -qF 'fresh.md' <<< "$hit" || fail "真实命中未显示"
+if grep -qE 'cass-001|INFO fixture log' <<< "$hit"; then fail "命中后误降级或日志混入正文"; fi
+ok "按 recent JSON 数组判空，stderr 不污染结果"
+
+printf '\nrecover_on_resume: true\n' >> "$WS/AGENTS.local.md"
+recovered="$(cd "$WS/sub-alpha" && "$CLI" resume)"
+if grep -q '缺少 GNU timeout' <<< "$recovered"; then
+  [ ! -e "$FIXTURE_CALLS" ] || fail "无限时工具时不应运行 recover"
+else
+  [ -s "$FIXTURE_CALLS" ] && ! grep -qF '[WARN_RECOVER]' <<< "$recovered" || fail "开启后补送未成功"
+  for outcome in fail offline slow; do
+    export FIXTURE_RECOVER="$outcome"
+    pkt="$(cd "$WS/sub-alpha" && "$CLI" resume)"
+    grep -qF '[WARN_RECOVER]' <<< "$pkt" && grep -qF 'fresh.md' <<< "$pkt" || fail "补送 $outcome 未报告滞后或丢失现场"
+    if [ "$outcome" = slow ] && [ -e "$FIXTURE_CALLS.finished" ]; then fail "接手等到慢 recover 结束"; fi
+  done
+fi
+ok "补送按工作区启用，失败/超时保留接手包"
 # 13. 技能 references 引用完整性校验（防止悬空引用）
 for sk in "$ROOT"/skills/*/SKILL.md; do
   dir="$(dirname "$sk")"

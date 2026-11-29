@@ -6,7 +6,7 @@
 set -euo pipefail
 shopt -s nullglob
 
-VERSION="2.0.8"
+VERSION="2.0.9"
 
 die() { printf '[SKEIN_ERR] %s\n' "$*" >&2; exit 2; }
 gap() { printf '[HANDOFF_GAP] %s\n' "$*" >&2; exit 1; }
@@ -231,7 +231,7 @@ select_anchors() {
 }
 
 cmd_init() {
-  local workspace="" data_home="${SKEIN_DATA_HOME:-}" init_git=0 with_trae=0 adopt_existing=0 update_rules=0
+  local workspace="" data_home="" init_git=0 with_trae=0 adopt_existing=0 update_rules=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --workspace)      [ $# -ge 2 ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
@@ -273,17 +273,17 @@ EOF
   fi
 
   local existing_local="$scope/AGENTS.local.md" d=""
-  if [ -z "$data_home" ] && [ -f "$existing_local" ]; then
-    local routed_dir
-    routed_dir="$(kv "$existing_local" data_dir || true)"
-    if [ -n "$routed_dir" ]; then
-      mkdir -p "$routed_dir" || gap "无法访问路由中的 data_dir：$routed_dir"
-      d="$(cd "$routed_dir" && pwd -P)"
-      data_home="$(dirname "$d")"
+  if [ -f "$existing_local" ]; then
+    d="$(kv "$existing_local" data_dir || true)"
+    [ -n "$d" ] || gap "已有路由缺少 data_dir，请先核对；未创建新库"
+    if [ -n "$data_home" ] && [ "${data_home%/}/$name" != "$d" ] && ! [ "$data_home/$name" -ef "$d" ]; then
+      gap "显式 --data 与已有路由冲突：$data_home/$name ≠ $d"
     fi
-  fi
-  if [ -z "$d" ]; then
-    [ -n "$data_home" ] || data_home="$HOME/skein-data"
+    mkdir -p "$d" || gap "无法访问路由中的数据目录：$d"
+    d="$(cd "$d" && pwd -P)"
+    data_home="$(dirname "$d")"
+  else
+    data_home="${data_home:-${SKEIN_DATA_HOME:-$HOME/skein-data}}"
     mkdir -p "$data_home" || gap "无法创建数据家：$data_home"
     data_home="$(cd "$data_home" && pwd -P)"
     d="$data_home/$name"
@@ -583,21 +583,27 @@ anchor_view() {
 anchor_freshness() {
   local file="$1" updated py=""
   updated="$(kv "$file" updated_at || true)"
-  [ -n "$updated" ] || return 0
   if command -v python3 >/dev/null 2>&1; then py=python3
   elif command -v python >/dev/null 2>&1; then py=python; fi
   if [ -n "$py" ]; then
-    "$py" - "$file" "$updated" <<'PY' 2>/dev/null || printf 'updated_at: %s\n' "$updated"
+    PYTHONIOENCODING=utf-8 "$py" - "$(wp "$file")" "$updated" <<'PY' 2>/dev/null || printf 'updated_at: %s\n' "$updated"
+from datetime import datetime
 import os, sys, time
-path, updated = sys.argv[1], sys.argv[2]
-age = max(0, int(time.time() - os.path.getmtime(path)))
+path, updated = sys.argv[1:]
+try:
+    timestamp = datetime.fromisoformat(updated.replace("Z", "+00:00")).timestamp()
+    source = updated
+except (ValueError, OverflowError, OSError):
+    timestamp = os.path.getmtime(path)
+    source = "旧格式，按文件修改时间估算"
+age = max(0, int(time.time() - timestamp))
 if age < 60:
     label = f"{age} 秒前"
 elif age < 3600:
     label = f"{age // 60} 分钟前"
 else:
     label = f"{age // 3600} 小时 {(age % 3600) // 60} 分钟前"
-print(f"updated_at: {updated}（约 {label}）")
+print(f"updated_at: {source}（约 {label}）")
 if age >= 1800:
     print("[STALE_ANCHOR] 锚点已超过 30 分钟未更新，下一步可能已过时，请以 Git 现场、探针与外部会话为准。")
 PY
@@ -606,37 +612,73 @@ PY
   fi
 }
 
-# 非 Git 多仓工作区根：自动汇总登记的子仓及 worktrees 状态
-workspace_subrepos_live() {
-  local idx="$KB/facts/projects/INDEX.md" found=0 seen="" rel full br sha st
-  local candidates=()
+# Enumerate the registered repos, then let Git locate their linked worktrees.
+workspace_inventory() {
+  local idx="$KB/facts/projects/INDEX.md" rel dir field path known
+  local repos=()
+  WS_TREES=()
   if [ -f "$idx" ]; then
     while IFS= read -r rel; do
-      [ -n "$rel" ] && [ "$rel" != "." ] && candidates+=("$rel")
-    done < <(awk -F'|' '/^\| `/ { gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", $3); if ($3 != "") print $3 }' "$idx")
+      [ -n "$rel" ] && [ "$rel" != "." ] && repos+=("$SCOPE/$rel")
+    done < <(awk -F'|' '/^\| `/ { gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", $3); print $3 }' "$idx")
   fi
-  local d
-  for d in "$SCOPE"/worktrees/*/; do
-    [ -d "$d" ] || continue
-    rel="${d#"$SCOPE"/}"; rel="${rel%/}"
-    candidates+=("$rel")
+  # Preserve discovery of older, standalone checkouts in this layout.
+  for dir in "$SCOPE"/worktrees/*/; do repos+=("$dir"); done
+  for dir in "${repos[@]}"; do
+    is_repo_root "$dir" || continue
+    while IFS= read -r -d '' field; do
+      [[ "$field" == "worktree "* ]] || continue
+      path="${field#worktree }"
+      [ -d "$path" ] || continue
+      path="$(cd "$path" && pwd -P)" || continue
+      for known in "${WS_TREES[@]}"; do
+        [ "$known" != "$path" ] || continue 2
+      done
+      WS_TREES+=("$path")
+    done < <(git -C "$dir" worktree list --porcelain -z)
   done
-  for rel in "${candidates[@]}"; do
-    case $'\n'"$seen"$'\n' in *$'\n'"$rel"$'\n'*) continue ;; esac
-    seen="${seen}${seen:+$'\n'}${rel}"
-    full="$SCOPE/$rel"
-    is_repo_root "$full" || continue
-    found=1
-    br="$(git -C "$full" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unborn)"
-    sha="$(git -C "$full" rev-parse --short HEAD 2>/dev/null || echo unborn)"
-    if [ -n "$(git -C "$full" status --porcelain 2>/dev/null || true)" ]; then
-      st="dirty"
-    else
-      st="clean"
+}
+
+workspace_subrepos_live() {
+  local path br sha status st
+  for path in "${WS_TREES[@]}"; do
+    br="$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unborn)"
+    sha="$(git -C "$path" rev-parse --short HEAD 2>/dev/null || echo unborn)"
+    if ! status="$(git -C "$path" status --porcelain 2>/dev/null)"; then st=unknown
+    elif [ -n "$status" ]; then st=dirty
+    else st=clean; fi
+    say "- ${path#"$SCOPE"/} | $br | $sha | $st"
+  done
+  [ "${#WS_TREES[@]}" -gt 0 ] || say "not_a_git_repo（未发现已登记的子仓）"
+}
+
+# Restrict workspace-level choices to anchors whose owning directory is still present.
+workspace_tasks() {
+  local id="$1" f path owner i
+  local files=("$CKPT"/*.md) trees=("$SCOPE" "${WS_TREES[@]}") native=()
+  WS_TASKS=()
+  WS_OWNERS=()
+  if [ -n "$id" ]; then
+    validate_id "$id"
+    files=("$CKPT/$id.md")
+  fi
+  for owner in "${trees[@]}"; do native+=("$(wp "$owner")"); done
+  for f in "${files[@]}"; do
+    [ -f "$f" ] || continue
+    path="$(kv "$f" repo_path || true)"
+    if [ -z "$path" ]; then
+      # Legacy anchors referenced the repository relative to the route.
+      path="$(kv "$f" repo_rel || true)"
+      [ -n "$path" ] && [ -d "$SCOPE/$path" ] || continue
+      path="$(wp "$(cd "$SCOPE/$path" && pwd -P)")"
     fi
-    say "- $rel | $br | $sha | $st"
+    for i in "${!trees[@]}"; do
+      [ "$path" = "${native[i]}" ] || continue
+      WS_TASKS+=("$f")
+      WS_OWNERS+=("${trees[i]}")
+      break
+    done
   done
-  [ "$found" -eq 1 ] || say "not_a_git_repo（且未在 INDEX.md 或 worktrees/ 中发现子仓）"
 }
 
 cmd_mark() {
@@ -677,6 +719,7 @@ EOF
   id="${id:-$BOUND_ID}"
   [ -n "$id" ] || id="${REPO_NAME}-$(date '+%Y%m%d-%H%M%S')-$$"
 
+  [ ! -e "$CKPT/done/$id.md" ] || gap "任务 $id 已归档，请为新任务指定新 ID"
   local target="$CKPT/${id}.md"
   local head_sha="none" branch="none"
   if [ -n "$REPO" ]; then
@@ -715,7 +758,10 @@ updated_at: $(now_iso)
 ## 6. 下一步
 - $next
 EOF
-  mv -f "$tmp" "$target"
+  if ! mv -n "$tmp" "$target" || [ -e "$tmp" ]; then
+    rm -f "$tmp"
+    gap "任务 $id 已存在或创建失败，保留原记录"
+  fi
   say "ANCHOR_OK task_id=$id file=$(wp "$target")"
 }
 
@@ -778,10 +824,127 @@ cmd_close() {
   local src="$CKPT/${id}.md"
   [ -f "$src" ] || gap "任务不存在：$src"
   mkdir -p "$CKPT/done"
-  sed "s/^status: ACTIVE/status: CLOSED/" "$src" > "$CKPT/done/${id}.md"
-  rm -f "$src"
+  local archived="$CKPT/done/$id.md"
+  [ ! -e "$archived" ] || gap "任务 $id 已有归档，保留活跃记录及历史文件"
+  (
+    local tmp
+    tmp="$(mktemp "$CKPT/done/.close.XXXXXXXX")" || exit 1
+    trap "$(printf 'rm -f -- %q' "$tmp")" EXIT
+    sed 's/^status: ACTIVE$/status: CLOSED/' "$src" > "$tmp" || exit 1
+    mv -n "$tmp" "$archived" || exit 1
+    [ ! -e "$tmp" ] || gap "归档冲突，已保留活跃记录"
+    rm -f "$src"
+  ) || gap "归档未完成，保留现有任务记录"
   say "CLOSED task_id=$id"
 }
+
+# Return 0 for hits, 3 for an empty array, 1 for an invalid response.
+recent_summary() {
+  local py rc
+  for py in python3 python; do
+    command -v "$py" >/dev/null 2>&1 || continue
+    rc=0
+    PYTHONIOENCODING=utf-8 "$py" - "$(wp "$1")" <<'PY' || rc=$?
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        hits = json.load(f)
+    if not isinstance(hits, list):
+        raise ValueError("expected list")
+    if any(not isinstance(hit, dict) or "path" not in hit for hit in hits[:10]):
+        raise ValueError("invalid recent entry")
+    for hit in hits[:10]:
+        print(str(hit["path"])[:240], str(hit.get("updated_at", ""))[:40])
+        print(str(hit.get("title", ""))[:160], str(hit.get("snippet", ""))[:240])
+except (OSError, ValueError, TypeError, KeyError):
+    sys.exit(4)
+sys.exit(0 if hits else 3)
+PY
+    case "$rc" in 0|3) return "$rc" ;; 4) return 1 ;; esac
+  done
+  # ai-memory guarantees an array on success. Preserve the optional-Python CLI.
+  local payload
+  payload="$(<"$1")"
+  case "${payload//[[:space:]]/}" in
+    '[]') return 3 ;;
+    \[\{*\}\]) printf '%.4096s\n' "$payload"; return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+recover_before_resume() {
+  [ "$(kv "$LOCAL" recover_on_resume || true)" = true ] || return 0
+  local limiter="" name rc=0 py
+  for name in timeout gtimeout; do
+    if command -v "$name" >/dev/null 2>&1 && "$name" --version 2>/dev/null | grep 'GNU coreutils' >/dev/null; then
+      limiter="$name"; break
+    fi
+  done
+  if [ -z "$limiter" ]; then
+    say "[WARN_RECOVER] 缺少 GNU timeout/gtimeout，已跳过自动补送；外部记录可能滞后"
+    return 0
+  fi
+  "$limiter" -k 1s 3s ai-memory recover --json > "$1" 2>/dev/null || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    say "[WARN_RECOVER] 补送未完成（退出码 $rc），外部记录可能滞后"
+    return 0
+  fi
+  for py in python3 python; do
+    command -v "$py" >/dev/null 2>&1 || continue
+    if ! "$py" - "$(wp "$1")" <<'PY' 2>/dev/null
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    r = json.load(f)
+ok = (r["reachable"] and not r["spool_lock_busy"] and not r["spool_incomplete"]
+      and not r["spool"]["remaining"] and not r["spool"]["dropped"]
+      and not r["journal_remaining"] and not r.get("journal_error"))
+sys.exit(0 if ok else 1)
+PY
+    then say "[WARN_RECOVER] 补送报告未确认全部完成，外部记录可能滞后"; fi
+    return 0
+  done
+  say "[WARN_RECOVER] 无 Python 解析补送报告，外部记录新鲜度未确认"
+}
+
+# Keep stderr out of successful JSON. The subshell owns and removes temp files.
+external_capture() (
+  cd "${REPO:-$PWD}" || exit 1
+  local tmp rc=0
+  if command -v ai-memory >/dev/null 2>&1; then
+    tmp="$(mktemp -d)" || return 1
+    trap "$(printf 'rm -rf -- %q' "$tmp")" EXIT
+    recover_before_resume "$tmp/recover.json"
+    say "--- EXTERNAL_CAPTURE: ai-memory (recent) ---"
+    if ai-memory recent --json > "$tmp/recent.json" 2>"$tmp/recent.err"; then
+      recent_summary "$tmp/recent.json" || rc=$?
+      case "$rc" in
+        0) return 0 ;;
+        3) say "(ai-memory 正常响应，当前项目暂无近期捕获页)" ;;
+        *) say "[WARN_EXTERNAL_CAPTURE] ai-memory recent 返回无效 JSON" ;;
+      esac
+    else
+      rc=$?
+      if grep -qiE '404 Not Found|not found in workspace' "$tmp/recent.err"; then
+        say "(ai-memory 服务在线，当前项目尚未产生首次捕获记录)"
+      else
+        say "[WARN_EXTERNAL_CAPTURE] ai-memory recent 执行失败（exit $rc）"
+        sed -n '1,5p' "$tmp/recent.err"
+      fi
+    fi
+  fi
+  if command -v cass >/dev/null 2>&1; then
+    say "--- EXTERNAL_CAPTURE_FALLBACK: cass (sessions) ---"
+    local cass_out
+    if cass_out="$(cass sessions --workspace "$(wp "$PWD")" --json --limit 3 2>&1)"; then
+      printf '%s\n' "$cass_out" | sed -n '1,25p'
+    else
+      rc=$?
+      say "[WARN_CASS] cass sessions 执行失败（exit $rc）：$(printf '%s\n' "$cass_out" | sed -n '1p')"
+    fi
+  elif ! command -v ai-memory >/dev/null 2>&1; then
+    say "--- EXTERNAL_CAPTURE: none (仅依靠任务锚点 + Git 现场) ---"
+  fi
+)
 
 cmd_resume() {
   load_route
@@ -795,6 +958,41 @@ cmd_resume() {
     esac
   done
 
+  local root_inventory=0
+  if [ -z "$REPO" ]; then
+    workspace_inventory
+    if [ "$PWD" -ef "$SCOPE" ]; then
+      root_inventory=1
+      workspace_tasks "$id"
+      if [ "${#WS_TASKS[@]}" -eq 1 ] && [ "${WS_OWNERS[0]}" != "$SCOPE" ]; then
+        local owner="${WS_OWNERS[0]}" args=(--id "$(basename "${WS_TASKS[0]}" .md)")
+        [ "$full" -eq 0 ] || args+=(--full)
+        # Only enter a worktree routed to this checkpoint store.
+        (
+          cd "$owner" || exit 1
+          local route
+          route="$(find_scope)" || gap "任务现场缺少路由：$(wp "$owner")"
+          [ "$(kv "$route/AGENTS.local.md" checkpoints || true)" -ef "$CKPT" ] ||
+            gap "任务现场指向其他检查点目录：$(wp "$owner")"
+          cmd_resume "${args[@]}"
+        )
+        return
+      fi
+    fi
+  fi
+  if [ "$root_inventory" -eq 1 ]; then MATCHES=("${WS_TASKS[@]}")
+  else select_anchors "$id"; fi
+  local i owner_label
+  if [ -n "$id" ] && [ "${#MATCHES[@]}" -eq 0 ]; then gap "指定的任务不存在：$id"; fi
+  if [ "${#MATCHES[@]}" -gt 1 ]; then
+    say "--- TASK_ANCHOR: MULTIPLE (${#MATCHES[@]} 个候选，请先选择，再运行 resume --id <ID>) ---"
+    for i in "${!MATCHES[@]}"; do
+      owner_label=""
+      if [ "$root_inventory" -eq 1 ]; then owner_label="$(wp "${WS_OWNERS[i]}") | "; fi
+      say "- $(basename "${MATCHES[i]}" .md) | ${owner_label}$(anchor_view goal "${MATCHES[i]}")"
+    done
+    return 0
+  fi
   say "=== SKEIN RESUME PACKET ==="
   say "scope: $(wp "$SCOPE")"
   say "repo: ${REPO_REL:-.} ($(wp "${REPO:-$PWD}"))"
@@ -858,23 +1056,12 @@ cmd_resume() {
   fi
 
   say ""
-  select_anchors "$id"
-  local f
-  if [ -n "$id" ] && [ "${#MATCHES[@]}" -eq 0 ]; then gap "指定的任务不存在：$id"; fi
   if [ "${#MATCHES[@]}" -eq 0 ]; then
     say "--- TASK_ANCHOR: NONE (无显式任务锚点，请结合 ai-memory/Git 现场重建) ---"
-  elif [ "${#MATCHES[@]}" -eq 1 ]; then
+  else
     say "--- TASK_ANCHOR: SINGLE ($(basename "${MATCHES[0]}" .md)) ---"
     anchor_freshness "${MATCHES[0]}"
     if [ "$full" -eq 1 ]; then cat "${MATCHES[0]}"; else anchor_view compact "${MATCHES[0]}"; fi
-  else
-    say "--- TASK_ANCHOR: MULTIPLE (${#MATCHES[@]} 个未完任务，请先列清单问用户选哪项) ---"
-    for f in "${MATCHES[@]}"; do
-      local tid g
-      tid="$(basename "$f" .md)"
-      g="$(anchor_view goal "$f")"
-      say "- $tid | $g"
-    done
   fi
 
   # 可选项目只读探针（在 AGENTS.local.md 配置 probe_cmd，接手时自动带出 Chrome/broker/最新报告等专属现场）
@@ -891,48 +1078,8 @@ cmd_resume() {
     fi
   fi
 
-  # 外部自动留痕读取：优先 ai-memory recent；若为空/404 且装有 cass，自动降级拉取 cass sessions
   say ""
-  # 接手前冲刷本地 hook spool，确保 ai-memory recent 读到最新事件（hook-drain 401 时靠这步兜底）
-  if command -v ai-memory >/dev/null 2>&1; then
-    ai-memory recover >/dev/null 2>&1 || true
-  fi
-  local need_cass=0
-  if command -v ai-memory >/dev/null 2>&1; then
-    say "--- EXTERNAL_CAPTURE: ai-memory (recent) ---"
-    local aim_out="" aim_rc=0
-    aim_out="$(cd "${REPO:-$PWD}" && ai-memory recent 2>&1)" || aim_rc=$?
-    if [ "$aim_rc" -eq 0 ] && [ -n "$aim_out" ]; then
-      printf '%s\n' "$aim_out" | sed -n '1,30p'
-    elif [ "$aim_rc" -eq 0 ]; then
-      say "(ai-memory 正常响应，当前项目暂无近期捕获页)"
-      need_cass=1
-    elif printf '%s' "$aim_out" | grep -qiE '404 Not Found|not found in workspace'; then
-      say "(ai-memory 服务在线，当前项目尚未产生首次捕获记录)"
-      need_cass=1
-    else
-      say "[WARN_EXTERNAL_CAPTURE] ai-memory recent 执行失败（exit $aim_rc）："
-      printf '%s\n' "$aim_out" | grep -iE 'error|fail|refused|denied' | head -n 5 || printf '%s\n' "$aim_out" | tail -n 5
-      need_cass=1
-    fi
-  else
-    need_cass=1
-  fi
-
-  if [ "$need_cass" -eq 1 ]; then
-    if command -v cass >/dev/null 2>&1; then
-      say "--- EXTERNAL_CAPTURE_FALLBACK: cass (sessions) ---"
-      local cass_out="" cass_rc=0
-      cass_out="$(cass sessions --workspace "$(wp "${REPO:-$PWD}")" --json --limit 3 2>&1)" || cass_rc=$?
-      if [ "$cass_rc" -eq 0 ] && [ -n "$cass_out" ]; then
-        printf '%s\n' "$cass_out" | sed -n '1,25p'
-      else
-        say "[WARN_CASS] cass sessions 执行失败（exit $cass_rc）：$(printf '%s' "$cass_out" | head -n 1)"
-      fi
-    elif ! command -v ai-memory >/dev/null 2>&1; then
-      say "--- EXTERNAL_CAPTURE: none (仅依靠任务锚点 + Git 现场) ---"
-    fi
-  fi
+  external_capture
 
   if command -v kanban-md >/dev/null 2>&1 && [ -f "$BOARD/config.yml" ]; then
     say ""
@@ -950,10 +1097,11 @@ cmd_wt_add() {
   local wt_base="$WT_ROOT/${REPO_NAME}-$(printf '%s' "$ORIGIN_REPO" | hash8)"
   local wt_dir="$wt_base/$task"
   local branch="feat/${task}"
-  mkdir -p "$wt_base"
-  git -C "$REPO" worktree add -b "$branch" "$wt_dir" HEAD
   local task_id
   task_id="wt-$(printf '%s\n%s' "$ORIGIN_REPO" "$task" | hash8)-${task##*/}"
+  [ ! -e "$CKPT/done/$task_id.md" ] || gap "该工作树的任务已归档，请为新任务选择其他名称"
+  mkdir -p "$wt_base"
+  git -C "$REPO" worktree add -b "$branch" "$wt_dir" HEAD
   { sed '/^worktree_task_id:/d' "$LOCAL"; printf '\nworktree_task_id: %s\n' "$task_id"; } > "$wt_dir/AGENTS.local.md"
   local ex
   ex="$(git -C "$REPO" rev-parse --git-path info/exclude 2>/dev/null || true)"
@@ -1080,7 +1228,7 @@ case "$SUB" in
   -v|--version) say "skein-cli $VERSION" ;;
   -h|--help|help)
     cat <<'EOF'
-skein-cli v2.0.8 — Skein 机械操作单命令封装层
+skein-cli v2.0.9 — Skein 机械操作单命令封装层
 
 子命令：
   init       初始化工作区、路由、离线知识库与档案索引（--trae 生成 TRAE 规则；--adopt-existing 收编老库）
