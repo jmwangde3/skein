@@ -109,6 +109,10 @@ bash install/install.sh --cli-only
 
 在非 Git 多仓根目录运行 `skein-cli resume` 会从登记子仓和 Git 注册的 worktree 中定位活跃任务。匹配一项时进入对应现场，匹配多项时仅列候选，选择后用 `skein-cli resume --id <ID>` 接手。已关闭的 ID 保留给原归档，新任务使用新 ID。
 
+多项目接手从工作区根开始。建库前可用 `skein-cli init --plan` 预览已有仓库和待确认归属的文件。项目在索引中标记为 `READY` 或 `PARTIAL` 后，`skein-cli projects list` 会显示本会话已接手的项目和尚可选择的项目。用户选定后，用 `skein-cli resume --project <路径>` 恢复现场，确认可写后用 `skein-cli projects claim <路径>` 登记接手。另一会话只从剩余项目中选择，直到列表显示 `ALL_CLAIMED`。需要交回项目时，原接手会话运行 `skein-cli projects release <路径>`。
+
+项目接手需要带 `sqlite3` 的 Python 3。登记留在工作区的私有数据目录，按会话标识去重；可传 `--session`，也可使用 `SKEIN_SESSION_ID` 或 Codex 的 `CODEX_THREAD_ID`。项目释放只变更接手归属，已有任务锚点照常保留。
+
 ### 档三：按需选装（用不到就别装）
 
 * [**kanban-md**](https://github.com/antopolskiy/kanban-md)：只有需要**两个 AI 并行认领任务**时才装，单文件纯 Markdown 看板，输出极省 token。

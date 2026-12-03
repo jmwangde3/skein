@@ -37,6 +37,63 @@ git -C "$WS/sub-beta" -c user.name=t -c user.email=t@local commit --allow-empty 
 [ -f "$DATA/测试工作区/kb/facts/workspace-map.md" ] || fail "未生成工作区地图"
 ok "中文路径建库、路由、地图、索引与 TRAE 规则生成成功"
 
+# An existing independent project belongs in the parent catalogue without sharing its notes.
+HANDOFF_WS="$TMP/交接工作区"
+mkdir -p "$HANDOFF_WS/子 项目" "$HANDOFF_WS/_tmp/弃用副本"
+git -C "$HANDOFF_WS" init -q
+git -C "$HANDOFF_WS/子 项目" init -q
+git -C "$HANDOFF_WS/_tmp/弃用副本" init -q
+printf '待分类\n' > "$HANDOFF_WS/待分类.md"
+"$CLI" init --workspace "$HANDOFF_WS/子 项目" --data "$DATA" >/dev/null
+preview="$("$CLI" init --workspace "$HANDOFF_WS" --plan)"
+grep -qF '子 项目 | 独立库' <<< "$preview" || fail "预览遗漏独立子项目"
+grep -qF '待分类.md' <<< "$preview" || fail "预览遗漏待确认归属的文件"
+if grep -qF '弃用副本' <<< "$preview" || [ -e "$HANDOFF_WS/AGENTS.local.md" ]; then fail "预览纳入临时仓或修改了工作区"; fi
+"$CLI" init --workspace "$HANDOFF_WS" --data "$DATA" >/dev/null
+handoff_index="$DATA/交接工作区/kb/facts/projects/INDEX.md"
+sed 's/| TODO |/| READY |/' "$handoff_index" > "$handoff_index.test"
+mv "$handoff_index.test" "$handoff_index"
+printf '\n> 人工确认的说明\n' >> "$handoff_index"
+git -C "$HANDOFF_WS/_tmp/弃用副本" status -sb >/dev/null
+git init -q "$HANDOFF_WS/待确认仓"
+"$CLI" init --workspace "$HANDOFF_WS" --data "$DATA" >/dev/null
+grep -qF '待确认仓.md | TODO' "$handoff_index" || fail "刷新未补登记候选"
+grep -qF '人工确认的说明' "$handoff_index" || fail "刷新覆盖人工登记说明"
+(
+  cd "$HANDOFF_WS/子 项目"
+  if "$CLI" projects list >/dev/null 2>&1; then fail "独立子项目绕过父工作区的接手登记"; fi
+  "$CLI" mark --id child-task --goal '恢复子项目独立锚点' --next '核对' >/dev/null
+)
+(
+  cd "$HANDOFF_WS"
+  context="$("$CLI" resume --project '子 项目')"
+  grep -qF 'TASK_ANCHOR: SINGLE (child-task)' <<< "$context" || fail "所选独立项目锚点未恢复"
+  initial="$("$CLI" projects list --session a)"
+  grep -qF 'OPEN (0/2)' <<< "$initial" || fail "只有已确认的两个项目应可接手"
+  [ ! -e "$DATA/交接工作区/project-handoff.sqlite3" ] || fail "预览接手列表不应创建会话数据"
+  "$CLI" projects claim . --session a > "$TMP/handoff-a.out" 2>&1 & a=$!
+  "$CLI" projects claim . --session b > "$TMP/handoff-b.out" 2>&1 & b=$!
+  if wait "$a"; then
+    if wait "$b"; then fail "并发重复接手同一项目"; fi
+    winner=a loser=b
+  elif wait "$b"; then winner=b loser=a
+  else fail "两个并发会话均未成功"; fi
+  owned="$("$CLI" projects list --session "$winner")"
+  grep -q $'^OWNED\t\.\t' <<< "$owned" || fail "当前会话无法找回自己的项目"
+  remaining="$("$CLI" projects list --session "$loser")"
+  grep -qx $'AVAILABLE\t子 项目' <<< "$remaining" || fail "另一个会话未看到剩余项目"
+  if "$CLI" projects claim '子 项目' --session "$winner" >/dev/null 2>&1; then fail "同一会话重复占用项目"; fi
+  "$CLI" projects claim '子 项目' --session "$loser" >/dev/null
+  all="$("$CLI" projects list --session c)"
+  grep -qF 'ALL_CLAIMED (2/2)' <<< "$all" || fail "全部接手没有报告完成"
+  receipt="$(awk -F'\t' '$2=="." { print $3 }' <<< "$all")"
+  if "$CLI" projects release . --session c >/dev/null 2>&1; then fail "外部会话可无凭据释放项目"; fi
+  "$CLI" projects release . --session c --stopped "$receipt" >/dev/null
+  "$CLI" projects claim . --session c >/dev/null
+  if "$CLI" projects release . --session "$winner" --stopped "$receipt" >/dev/null 2>&1; then fail "过期凭据释放了新会话的项目"; fi
+)
+ok "独立子项目发现、只读预览、会话过滤和并发接手互斥通过"
+
 # 2. 归属冲突拦截
 WS2="$TMP/other/测试工作区"
 mkdir -p "$WS2"

@@ -92,6 +92,56 @@ skip_dir() {
   esac
 }
 
+discover_projects() {
+  local scope="$1" dir candidate rel name
+  is_repo_root "$scope" && printf '.\n'
+  for dir in "$scope"/*/; do
+    name="$(basename "${dir%/}")"
+    case "$name" in _tmp|tmp|archive|archives|归档|worktrees|*'|'*|*'`'*|*$'\t'*|*$'\n'*) continue ;; esac
+    skip_dir "$name" && continue
+    [ -L "${dir%/}" ] && continue
+    for candidate in "$dir" "$dir"*/; do
+      candidate="${candidate%/}"
+      name="$(basename "$candidate")"
+      case "$name" in _tmp|tmp|archive|archives|归档|worktrees|*'|'*|*'`'*|*$'\t'*|*$'\n'*) continue ;; esac
+      skip_dir "$name" && continue
+      [ -L "$candidate" ] && continue
+      is_repo_root "$candidate" || continue
+      # A .git file can also be a submodule; only skip linked worktrees.
+      if [ -f "$candidate/.git" ] && [ -f "$(git -C "$candidate" rev-parse --path-format=absolute --git-path commondir)" ]; then
+        continue
+      fi
+      rel="${candidate#"$scope"/}"
+      printf '%s\n' "$rel"
+    done
+  done
+  return 0
+}
+
+independent_project_route() {
+  local project="$1" route="$1/AGENTS.local.md" data scope kb checkpoints worktrees owner
+  scope="$(kv "$route" scope || true)"
+  data="$(kv "$route" data_dir || true)"
+  kb="$(kv "$route" kb || true)"
+  checkpoints="$(kv "$route" checkpoints || true)"
+  worktrees="$(kv "$route" worktree_root || true)"
+  [ -n "$scope" ] && [ "$scope" -ef "$project" ] || return 1
+  [ -n "$data" ] && [ -f "$data/.skein-scope" ] && [ -d "$kb" ] && [ -d "$checkpoints" ] && [ -d "$worktrees" ] || return 1
+  owner="$(head -n 1 "$data/.skein-scope" | tr -d '\r')"
+  [ -n "$owner" ] && [ "$owner" -ef "$project" ]
+}
+
+project_index_rows() {
+  local index="$1"
+  [ -f "$index" ] || return 0
+  awk -F'|' '/^\| `/ && NF >= 6 {
+    path=$3; status=$(NF-1);
+    gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", path);
+    gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", status);
+    if (length(path)) printf "%s\t%s\n", path, status;
+  }' "$index"
+}
+
 current_repo_info() {
   local origin configured_scope first
   BOUND_ID="$(kv "$LOCAL" worktree_task_id || true)"
@@ -231,7 +281,7 @@ select_anchors() {
 }
 
 cmd_init() {
-  local workspace="" data_home="" init_git=0 with_trae=0 adopt_existing=0 update_rules=0
+  local workspace="" data_home="" init_git=0 with_trae=0 adopt_existing=0 update_rules=0 plan=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --workspace)      [ $# -ge 2 ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
@@ -240,15 +290,17 @@ cmd_init() {
       --trae)           with_trae=1; shift ;;
       --adopt-existing) adopt_existing=1; shift ;;
       --update-rules)   update_rules=1; shift ;;
+      --plan)           plan=1; shift ;;
       -h|--help)
         cat <<'EOF'
-用法：skein-cli init [--workspace <目录>] [--data <数据家>] [--git-init] [--trae] [--adopt-existing] [--update-rules]
+用法：skein-cli init [--workspace <目录>] [--data <数据家>] [--git-init] [--trae] [--adopt-existing] [--update-rules] [--plan]
   --workspace       工作区根目录（默认当前目录）
   --data            私有数据目录根（默认 ~/skein-data 或 $SKEIN_DATA_HOME）
   --git-init        若工作区根尚非 Git 仓且内部无子仓，则自动执行 git init
   --trae            额外生成 TRAE CN 项目规则 .trae/rules/project_rules.md
   --adopt-existing  就地收编已有老数据目录（默认保留 AGENTS.md 原有 skein-rules 块不覆盖）
   --update-rules    显式替换 AGENTS.md 中已有的 skein-rules 块（替换前自动备份到 backups/）
+  --plan            只预览现有项目候选和待确认归属的顶层文件或目录
 EOF
         exit 0 ;;
       *) die "未知参数：$1" ;;
@@ -261,15 +313,45 @@ EOF
   scope="$(cd "$workspace" && pwd -P)"
   name="$(basename "$scope")"
 
-  local nested=""
-  while IFS= read -r -d '' f; do nested="${nested}${f}"$'\n'; done < <(
+  local nested="" f rel repo_list route_kind path
+  repo_list="$(discover_projects "$scope")"
+  while IFS= read -r -d '' f; do
+    rel="${f#"$scope"/}"
+    rel="${rel%/AGENTS.local.md}"
+    if grep -qxF -- "$rel" <<< "$repo_list" && independent_project_route "${f%/*}"; then
+      continue
+    fi
+    nested="${nested}${rel}"$'\n'
+  done < <(
     find "$scope" -mindepth 2 \
-      \( -name .git -o -name node_modules -o -name .venv -o -name venv -o -name dist -o -name build -o -name target \) -prune -o \
+      \( -name .git -o -name node_modules -o -name .venv -o -name venv -o -name dist -o -name build -o -name target \
+         -o -name _tmp -o -name tmp -o -name archive -o -name archives -o -name 归档 -o -name worktrees -o -name .worktrees \) -prune -o \
       -name AGENTS.local.md -type f -print0 2>/dev/null || true
   )
+  if [ "$plan" -eq 1 ]; then
+    say '--- PROJECT_CANDIDATES ---'
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      route_kind='工作区库'
+      if [ "$rel" != . ] && [ -f "$scope/$rel/AGENTS.local.md" ]; then
+        if independent_project_route "$scope/$rel"; then route_kind='独立库'; else route_kind='路由待核对'; fi
+      fi
+      printf -- '- %s | %s\n' "$rel" "$route_kind"
+    done <<< "$repo_list"
+    say '--- REVIEW_FILE_OWNERSHIP ---'
+    for path in "$scope"/*; do
+      rel="${path##*/}"
+      case "$rel" in AGENTS.md|AGENTS.local.md|CLAUDE.md|GEMINI.md|_tmp|tmp|archive|archives|归档|worktrees) continue ;; esac
+      skip_dir "$rel" && continue
+      case $'\n'"$repo_list"$'\n' in *$'\n'"$rel"$'\n'*|*$'\n'"$rel/"*) continue ;; esac
+      printf -- '- %q\n' "$rel"
+    done
+    if [ -n "$nested" ]; then printf '\n待核对的子路由：\n%s' "$nested"; fi
+    return 0
+  fi
   if [ -n "$nested" ]; then
-    printf '发现子目录存在 AGENTS.local.md（会遮蔽工作区路由）：\n%s' "$nested" >&2
-    gap "请先与用户确认子路由去留，本命令不自动删除"
+    printf '发现未能核验归属的子路由：\n%s' "$nested" >&2
+    gap "请先核对这些子路由的归属标记和项目路径"
   fi
 
   local existing_local="$scope/AGENTS.local.md" d=""
@@ -340,7 +422,7 @@ EOF
 
 - 一次可完成、易于重做且没有待交接决定的小改动，可直接处理，零次 Skein 专用调用。其余可能留下半成品的任务，首次实质修改或启动长耗时操作前，运行 `skein-cli mark --goal "<目标>" --next "<下一步>"` 留最小锚点。
 - 目标/约束变更、做出关键决策或排除某方案时，运行 `skein-cli note --type <goal|decision|constraint|excluded|hypothesis|next> "<一句话>"`。
-- 换助手、新会话或用户说「接手」时，运行 `skein-cli resume`（单未完任务直接恢复，多任务先问用户）；同会话说「继续」不触发接手。
+- 换助手、新会话或用户说「接手」时，按 `agent-handoff` 恢复。工作区根先运行 `skein-cli projects list`；确认项目后再恢复任务。同会话说「继续」不触发接手。
 - 路径统一从 `AGENTS.local.md` 读取；缺键停手报 `[HANDOFF_GAP]`。
 <!-- /skein-rules -->
 EOF
@@ -417,24 +499,6 @@ EOF
 EOF
   fi
 
-  local repo_list=""
-  if is_repo_root "$scope"; then
-    repo_list="."
-  fi
-  local sub cand rel
-  for sub in "$scope"/*/; do
-    [ -d "$sub" ] || continue
-    skip_dir "$(basename "${sub%/}")" && continue
-    for cand in "$sub" "$sub"*/; do
-      [ -d "$cand" ] || continue
-      skip_dir "$(basename "${cand%/}")" && continue
-      is_repo_root "$cand" || continue
-      rel="${cand#"$scope"/}"; rel="${rel%/}"
-      case $'\n'"$repo_list"$'\n' in *$'\n'"$rel"$'\n'*) continue ;; esac
-      repo_list="${repo_list}${repo_list:+$'\n'}${rel}"
-    done
-  done
-
   if [ -z "$repo_list" ] && [ "$init_git" -eq 1 ]; then
     git -C "$scope" init -q
     grep -qxF '/AGENTS.local.md' "$scope/.gitignore" 2>/dev/null || printf '\n/AGENTS.local.md\n' >> "$scope/.gitignore"
@@ -444,27 +508,45 @@ EOF
 
   local idx="$kb/facts/projects/INDEX.md"
   if [ -n "$repo_list" ]; then
-    local tmp="$idx.$$.tmp"
+    local tmp="$idx.$$.tmp" additions="$idx.$$.rows" rows index_has_library_column=0
+    rows="$(project_index_rows "$idx")"
+    if [ -f "$idx" ] && awk -F'|' '/^\|---/ && NF == 7 { found=1 } END { exit !found }' "$idx"; then
+      index_has_library_column=1
+    fi
     {
-      printf '# 项目档案索引\n\n'
-      printf '> 接手时只读当前子项目对应档案，禁止全读。\n\n'
-      printf '| 仓 | 相对路径 | 档案 | 状态 |\n'
-      printf '|---|---|---|---|\n'
       while IFS= read -r rel; do
         [ -n "$rel" ] || continue
-        local base file st
+        if [[ $'\n'"$rows" == *$'\n'"$rel"$'\t'* ]]; then continue; fi
+        local base file
         if [ "$rel" = "." ]; then base="$name"; else base="$(basename "$rel")"; fi
         file="${base}.md"
-        st="TODO"
-        if [ -f "$kb/facts/projects/$file" ]; then
-          st="$(sed -n 's/^- 状态：[[:space:]]*//p' "$kb/facts/projects/$file" | head -n 1 | tr -d '\r')"
-          [ -n "$st" ] || st="PARTIAL"
+        if [ "$index_has_library_column" -eq 1 ]; then
+          printf '| `%s` | `%s` | %s | %s | TODO |\n' "$base" "$rel" '待确认' "$file"
+        else
+          printf '| `%s` | `%s` | %s | TODO |\n' "$base" "$rel" "$file"
         fi
-        printf '| `%s` | `%s` | `%s` | %s |\n' "$base" "$rel" "$file" "$st"
       done <<< "$repo_list"
-    } > "$tmp"
-    mv -f "$tmp" "$idx"
-    generated+=(facts/projects/INDEX.md)
+    } > "$additions"
+    if [ ! -s "$idx" ]; then
+      {
+        printf '# 项目档案索引\n\n'
+        printf '> 接手时只读当前子项目对应档案，禁止全读。\n\n'
+        printf '| 仓 | 相对路径 | 档案 | 状态 |\n'
+        printf '|---|---|---|---|\n'
+        cat "$additions"
+      } > "$tmp"
+    elif [ -s "$additions" ]; then
+      awk 'NR==FNR { rows=rows $0 ORS; next }
+        seen && !added && $0 !~ /^\|/ { printf "%s", rows; added=1 }
+        /^\|[[:space:]]*---/ { seen=1 }
+        { print }
+        END { if (!added) printf "%s", rows }' "$additions" "$idx" > "$tmp"
+    fi
+    rm -f "$additions"
+    if [ -f "$tmp" ]; then
+      mv -f "$tmp" "$idx"
+      generated+=(facts/projects/INDEX.md)
+    fi
   fi
 
   local map_written=0
@@ -946,20 +1028,173 @@ external_capture() (
   fi
 )
 
-cmd_resume() {
-  load_route
-  current_repo_info
-  local id="" full=0
+project_catalog() {
+  local path status
+  while IFS=$'\t' read -r path status; do
+    case "$status" in READY|PARTIAL) printf '%s\n' "$path" ;; esac
+  done < <(project_index_rows "$KB/facts/projects/INDEX.md")
+}
+
+project_handoff_parent() {
+  local ancestor="$SCOPE" parent rel kb path status
+  while :; do
+    parent="$(dirname "$ancestor")"
+    [ "$parent" != "$ancestor" ] || return 0
+    ancestor="$parent"
+    [ -f "$ancestor/AGENTS.local.md" ] || continue
+    kb="$(kv "$ancestor/AGENTS.local.md" kb || true)"
+    [ -n "$kb" ] || continue
+    rel="${SCOPE#"${ancestor%/}"/}"
+    while IFS=$'\t' read -r path status; do
+      [ "$path" = "$rel" ] || continue
+      case "$status" in READY|PARTIAL) printf '%s' "$ancestor"; return 0 ;; esac
+    done < <(project_index_rows "$kb/facts/projects/INDEX.md")
+  done
+}
+
+registered_project_dir() {
+  local project="$1" dir
+  grep -qxF -- "$project" < <(project_catalog) || gap "项目未登记为 READY 或 PARTIAL：$project"
+  case "/$project/" in
+    /./) printf '%s' "$SCOPE"; return ;;
+    *//*|*/../*|*/./*|*\\*|*:*) gap "无效的工作区相对项目路径：$project" ;;
+  esac
+  dir="$(cd "$SCOPE/$project" && pwd -P)" || gap "项目目录不存在：$project"
+  [ "$dir" = "$SCOPE/$project" ] && is_repo_root "$dir" || gap "项目路径不指向登记的仓库根：$project"
+  if [ -f "$dir/AGENTS.local.md" ] && ! independent_project_route "$dir"; then
+    gap "项目独立路由归属无效：$project"
+  fi
+  printf '%s' "$dir"
+}
+
+cmd_projects() {
+  local action="${1:-list}" project="" session="${SKEIN_SESSION_ID:-${CODEX_THREAD_ID:-}}" stopped="" py owner dir locks parent
+  [ $# -eq 0 ] || shift
+  case "$action" in
+    list) ;;
+    claim|release) [ $# -gt 0 ] || die "缺项目相对路径"; project="$1"; shift ;;
+    -h|--help) say '用法：skein-cli projects [list|claim <路径>|release <路径>] [--session <会话标识>] [--stopped <接手凭据>]'; return ;;
+    *) die "未知项目操作：$action" ;;
+  esac
   while [ $# -gt 0 ]; do
     case "$1" in
-      --id) id="$2"; shift 2 ;;
+      --session) [ $# -ge 2 ] && [ -n "$2" ] || die "缺会话标识"; session="$2" ;;
+      --stopped) [ "$action" = release ] && [ $# -ge 2 ] && [ -n "$2" ] || die "--stopped 需要 release 及当前接手凭据"; stopped="$2" ;;
+      *) die "未知参数：$1" ;;
+    esac
+    shift 2
+  done
+  load_route
+  [ "$PWD" -ef "$SCOPE" ] || gap "请在工作区根执行 projects"
+  parent="$(project_handoff_parent)"
+  [ -z "$parent" ] || gap "当前项目由 $(wp "$parent") 统一登记接手，请从该工作区根执行 projects"
+  local catalog=() entry
+  while IFS= read -r entry; do catalog+=("$entry"); done < <(project_catalog | sort -u)
+  if [ "$action" = list ] && [ "${#catalog[@]}" -eq 0 ]; then
+    say 'PROJECT_HANDOFF: NO_REGISTERED'
+    return
+  fi
+  [ -n "$DATA_DIR" ] && [ -f "$DATA_DIR/.skein-scope" ] || gap "项目接手需要有效的 data_dir 和 .skein-scope"
+  owner="$(head -n 1 "$DATA_DIR/.skein-scope" | tr -d '\r')"
+  [ -n "$owner" ] && [ "$owner" -ef "$SCOPE" ] || gap "项目接手状态目录归属与本工作区不符"
+  if [ "$action" != list ]; then
+    [ -n "$session" ] || die "缺少稳定会话标识，请用 --session 或 SKEIN_SESSION_ID"
+    # Owners can release a registration even if its checkout has since moved.
+    if [ "$action" = claim ] || [ -n "$stopped" ]; then
+      dir="$(registered_project_dir "$project")" || return 1
+      if is_repo_root "$dir"; then
+        locks="$(check_bg_writers "$dir")" || gap "无法核对项目 Git 锁"
+        [ -z "$locks" ] || gap "项目仍有 Git 锁，请先核对写入状态：$project"
+      fi
+    fi
+  fi
+  py="$(command -v python3 || command -v python || true)"
+  [ -n "$py" ] || gap "项目接手需要 Python 3（含 sqlite3）"
+  SKEIN_HANDOFF_SESSION="$session" "$py" -X utf8 - "$DATA_DIR/project-handoff.sqlite3" "$action" "$project" "$stopped" ${catalog[@]+"${catalog[@]}"} <<'PY'
+import os
+from hashlib import sha256
+from pathlib import Path
+import secrets
+import sqlite3
+import sys
+from contextlib import closing
+
+
+def handoff(database, action, project, stopped, catalog, owner):
+    if action == "list":
+        claims = {}
+        if database.exists():
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claims'").fetchone():
+                    claims = {path: (session, receipt) for path, session, receipt in db.execute("SELECT * FROM claims")}
+        count = sum(path in claims for path in catalog)
+        state = "ALL_CLAIMED" if count == len(catalog) else "OPEN"
+        print(f"PROJECT_HANDOFF: {state} ({count}/{len(catalog)})")
+        for path in catalog:
+            if path not in claims:
+                print(f"AVAILABLE\t{path}")
+                continue
+            session, receipt = claims[path]
+            label = "OWNED" if session == owner else "CLAIMED"
+            print(f"{label}\t{path}\t{receipt}")
+        return
+
+    if action == "release" and not database.exists():
+        raise ValueError("没有可释放的接手记录")
+    with closing(sqlite3.connect(database, isolation_level=None, timeout=5.0)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS claims (project TEXT PRIMARY KEY, session TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL)")
+        claim = db.execute("SELECT session, receipt FROM claims WHERE project = ?", (project,)).fetchone()
+        if action == "claim":
+            if claim and claim[0] != owner:
+                raise ValueError("项目已被其他会话接手，请刷新候选列表")
+            existing = db.execute("SELECT project FROM claims WHERE session = ?", (owner,)).fetchone()
+            if existing and existing[0] != project:
+                raise ValueError(f"当前会话已接手 {existing[0]}")
+            receipt = claim[1] if claim else secrets.token_hex(8)
+            if not claim:
+                db.execute("INSERT INTO claims VALUES (?, ?, ?)", (project, owner, receipt))
+            result = f"OWNED\t{project}\t{receipt}"
+        else:
+            if not claim or (stopped and claim[1] != stopped) or (not stopped and claim[0] != owner):
+                raise ValueError("接手记录已变更，或当前会话无权释放")
+            db.execute("DELETE FROM claims WHERE project = ?", (project,))
+            result = f"RELEASED\t{project}"
+        db.commit()
+        print(result)
+
+
+try:
+    filename, action, project, stopped, *catalog = sys.argv[1:]
+    session = os.environ.get("SKEIN_HANDOFF_SESSION", "")
+    owner = sha256(session.encode("utf-8")).hexdigest() if session else ""
+    handoff(Path(filename).resolve(), action, project, stopped, catalog, owner)
+except (ValueError, OSError, sqlite3.Error) as exc:
+    sys.exit(f"[HANDOFF_GAP] {exc}")
+PY
+}
+
+cmd_resume() {
+  load_route
+  local id="" full=0 project="" dir
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --id) [ $# -ge 2 ] || die "缺 --id"; id="$2"; shift 2 ;;
       --full) full=1; shift ;;
+      --project) [ $# -ge 2 ] && [ -n "$2" ] || die "缺项目相对路径"; project="$2"; shift 2 ;;
       *) die "未知参数：$1" ;;
     esac
   done
+  if [ -n "$project" ]; then
+    [ "$PWD" -ef "$SCOPE" ] || gap "请在工作区根执行 resume --project"
+    dir="$(registered_project_dir "$project")" || return 1
+    cd "$dir"
+    load_route
+  fi
+  current_repo_info
 
   local root_inventory=0
-  if [ -z "$REPO" ]; then
+  if [ -z "$REPO" ] && [ -z "$project" ]; then
     workspace_inventory
     if [ "$PWD" -ef "$SCOPE" ]; then
       root_inventory=1
@@ -1217,6 +1452,7 @@ SUB="${1:-help}"
 shift || true
 case "$SUB" in
   init)     cmd_init "$@" ;;
+  projects) cmd_projects "$@" ;;
   map)      cmd_map "$@" ;;
   mark)     cmd_mark "$@" ;;
   note)     cmd_note "$@" ;;
@@ -1231,12 +1467,13 @@ case "$SUB" in
 skein-cli v2.0.9 — Skein 机械操作单命令封装层
 
 子命令：
-  init       初始化工作区、路由、离线知识库与档案索引（--trae 生成 TRAE 规则；--adopt-existing 收编老库）
+  init       初始化工作区和项目索引；--plan 只预览项目及文件归属候选
+  projects   列出项目接手进度，认领或释放接手记录（projects --help）
   map        刷新工作区顶层机械地图
   mark       写前最小留痕（创建/复用任务锚点，更新用 note）
   note       追加 1 行语义锚点（goal/constraint/decision/excluded/hypothesis/next）
   close      关闭并归档已完成任务
-  resume     默认简报，--full 展开完整任务锚点。输出接手上下文包（档案+Git现场+锚点+后台写入探测+ai-memory recent）
+  resume     输出接手上下文包；--project 从工作区根选择项目，--full 展开完整锚点
   wt-add     为并行子任务建独立 worktree 并复制路由
   wt-clean   合并后安全清理 worktree（拒绝强制覆盖脏树）
   check      体检路由、归属标记、最小档案与 ai-memory 连通性（--strict 将 WARN 视为失败）
