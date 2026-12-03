@@ -51,6 +51,13 @@ grep -qF '待分类.md' <<< "$preview" || fail "预览遗漏待确认归属的�
 if grep -qF '弃用副本' <<< "$preview" || [ -e "$HANDOFF_WS/AGENTS.local.md" ]; then fail "预览纳入临时仓或修改了工作区"; fi
 "$CLI" init --workspace "$HANDOFF_WS" --data "$DATA" >/dev/null
 handoff_index="$DATA/交接工作区/kb/facts/projects/INDEX.md"
+printf '\n## 待确认的项目归属\n\n- 外部服务：见旧库交接入口。\n\n## 其他\n\n- 其他说明\n' >> "$handoff_index"
+mkdir -p "$DATA/交接工作区/kb/archive/legacy-kb"
+printf '正文不会出现在预览\n' > "$DATA/交接工作区/kb/archive/legacy-kb/外部服务交接.md"
+preview="$("$CLI" init --workspace "$HANDOFF_WS" --plan)"
+grep -qF '外部服务：见旧库交接入口。' <<< "$preview" || fail "建库预览遗漏已记录的外部项目线索"
+grep -qF 'archive/legacy-kb/外部服务交接.md' <<< "$preview" || fail "建库预览遗漏旧库交接入口"
+if grep -qE '其他说明|正文不会出现在预览' <<< "$preview"; then fail "预览输出了无关小节或档案正文"; fi
 sed 's/| TODO |/| READY |/' "$handoff_index" > "$handoff_index.test"
 mv "$handoff_index.test" "$handoff_index"
 printf '\n> 人工确认的说明\n' >> "$handoff_index"

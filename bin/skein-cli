@@ -300,7 +300,7 @@ cmd_init() {
   --trae            额外生成 TRAE CN 项目规则 .trae/rules/project_rules.md
   --adopt-existing  就地收编已有老数据目录（默认保留 AGENTS.md 原有 skein-rules 块不覆盖）
   --update-rules    显式替换 AGENTS.md 中已有的 skein-rules 块（替换前自动备份到 backups/）
-  --plan            只预览现有项目候选和待确认归属的顶层文件或目录
+  --plan            只预览仓库候选、已记录的项目归属线索和待分类顶层文件
 EOF
         exit 0 ;;
       *) die "未知参数：$1" ;;
@@ -338,6 +338,23 @@ EOF
       fi
       printf -- '- %s | %s\n' "$rel" "$route_kind"
     done <<< "$repo_list"
+    if [ -f "$scope/AGENTS.local.md" ]; then
+      local plan_kb
+      plan_kb="$(kv "$scope/AGENTS.local.md" kb || true)"
+      if [ -n "$plan_kb" ] && [ -f "$plan_kb/facts/projects/INDEX.md" ]; then
+        say '--- RECORDED_PROJECT_LEADS ---'
+        awk '/^## 待确认的项目归属[[:space:]]*$/ { section=1; next }
+          section && /^#/ { exit }
+          section && /^- / { sub(/\r$/, ""); print }' "$plan_kb/facts/projects/INDEX.md"
+      fi
+      if [ -n "$plan_kb" ]; then
+        say '--- LEGACY_HANDOFF_CANDIDATES ---'
+        for path in "$plan_kb"/archive/legacy-kb/*交接*.md; do
+          [ -f "$path" ] || continue
+          printf -- '- archive/legacy-kb/%q\n' "${path##*/}"
+        done
+      fi
+    fi
     say '--- REVIEW_FILE_OWNERSHIP ---'
     for path in "$scope"/*; do
       rel="${path##*/}"
