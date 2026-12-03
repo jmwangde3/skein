@@ -113,6 +113,29 @@ bash install/install.sh --cli-only
 
 项目接手需要带 `sqlite3` 的 Python 3。登记留在工作区的私有数据目录，按会话标识去重；可传 `--session`，也可使用 `SKEIN_SESSION_ID` 或 Codex 的 `CODEX_THREAD_ID`。项目释放只变更接手归属，已有任务锚点照常保留。
 
+### 整理工作区
+
+首次建库会列出项目候选、旧交接入口和待归类文件。已有工作区运行 `skein-cli organize` 可查看同样的清单。先确认项目边界，再用本机 JSON 清单写明文件实体的目标位置、需要清理的旧链接、需要建立的本地项目入口。
+
+```json
+{
+  "moves": [{"from": "旧资料", "to": "网络项目/资料"}],
+  "remove_links": [{"path": "旧入口.md", "target": "网络项目/已有文档.md"}],
+  "projects": ["网络项目"]
+}
+```
+
+```bash
+skein-cli organize --manifest layout.json
+skein-cli init --plan --organize layout.json
+skein-cli init --organize layout.json
+skein-cli organize --apply layout.json
+```
+
+前两条只预览。新库用 `init --organize`，已有库用 `organize --apply`，两者均在整理后更新项目索引和地图。每个路径都相对于工作区根，项目入口放在前两层目录。`moves` 会搬动实体；如果目标是指向该实体的链接，原地换成实体。`remove_links` 校验目标后只移除旧入口。`projects` 会为普通目录创建本地 Git 项目，新项目档案仍需确认后登记为 `READY` 或 `PARTIAL`。
+
+整理清单在写入前整体校验。迁移已登记的仓库根、独立路由或关联工作树时，需要先处理其路由与锚点。清单中的具体移动依赖 Python 3，同一批次使用同一个工作区内的文件系统。
+
 ### 档三：按需选装（用不到就别装）
 
 * [**kanban-md**](https://github.com/antopolskiy/kanban-md)：只有需要**两个 AI 并行认领任务**时才装，单文件纯 Markdown 看板，输出极省 token。

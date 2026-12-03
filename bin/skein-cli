@@ -280,8 +280,282 @@ select_anchors() {
   return 0
 }
 
+organize_apply_plan() {
+  local scope="$1" manifest="$2" mode="$3" py kb registered="" protected="" local_file checkpoint file rel key
+  py="$(command -v python3 || command -v python || true)"
+  [ -n "$py" ] || gap "用整理清单需要 Python 3"
+  local_file="$scope/AGENTS.local.md"
+  if [ -f "$local_file" ]; then
+    kb="$(kv "$local_file" kb || true)"
+    [ -n "$kb" ] || gap "工作区路由缺少 kb"
+    registered="$(project_index_rows "$kb/facts/projects/INDEX.md" | cut -f1)"
+    checkpoint="$(kv "$local_file" checkpoints || true)"
+    if [ -n "$checkpoint" ]; then
+      for file in "$checkpoint"/*.md; do
+        rel="$(kv "$file" repo_rel || true)"
+        case "$rel" in ""|.|/*|[a-zA-Z]:*) ;; *) registered+=$'\n'"$rel" ;; esac
+      done
+    fi
+    for key in data_dir kb checkpoints board; do
+      rel="$(kv "$local_file" "$key" || true)"
+      [ -z "$rel" ] || protected+=$'\n'"$(wp "$rel")"
+    done
+  fi
+  SKEIN_ORGANIZE_REGISTERED="$registered" SKEIN_ORGANIZE_PROTECTED="$protected" \
+    "$py" -X utf8 - "$(wp "$scope")" "$manifest" "$mode" <<'PY'
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import shutil
+import stat
+import subprocess
+import sys
+
+
+def exists(path):
+    return os.path.lexists(path)
+
+
+def linked(path):
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def remove_link(path):
+    if path.is_symlink():
+        path.unlink()
+    elif linked(path):
+        path.rmdir()  # Windows junction: remove the directory entry only.
+    else:
+        raise ValueError(f"暂存项已经不是链接：{path}")
+
+
+def within(path, parent):
+    return path == parent or parent in path.parents
+
+
+def relative_path(root, value):
+    if not isinstance(value, str) or not value or any(ord(ch) < 32 for ch in value):
+        raise ValueError("整理路径须为非空的工作区相对路径")
+    parts = value.split("/")
+    workspace_metadata = {"agents.md", "claude.md", "gemini.md", ".gitignore", ".gitattributes",
+                          ".codex", ".claude", ".gemini", ".workbuddy", ".qoder", ".trae", ".agents"}
+    if (PureWindowsPath(value).drive or "\\" in value or ":" in value or
+            any(part in {"", ".", ".."} for part in parts) or
+            parts[0].casefold() in workspace_metadata or
+            any(part.casefold() in {".git", "agents.local.md", ".skein-organize.lock"} for part in parts)):
+        raise ValueError(f"无效或受保护的整理路径：{value}")
+    path = root.joinpath(*parts)
+    for parent in path.parents:
+        if parent == root:
+            break
+        if exists(parent) and (linked(parent) or not parent.is_dir()):
+            raise ValueError(f"整理路径的父级须为实际目录：{value}")
+    return path
+
+
+def read_actions(root, manifest):
+    plan = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    if not isinstance(plan, dict) or set(plan) - {"moves", "remove_links", "projects"}:
+        raise ValueError("清单只支持 moves、remove_links、projects 三个字段")
+    for field in plan:
+        if not isinstance(plan[field], list):
+            raise ValueError(f"{field} 必须是数组")
+
+    def pairs(field, first, second):
+        for entry in plan.get(field, []):
+            if not isinstance(entry, dict) or set(entry) != {first, second}:
+                raise ValueError(f"{field} 每项须有 {first} 与 {second}")
+            yield relative_path(root, entry[first]), relative_path(root, entry[second])
+
+    moves = list(pairs("moves", "from", "to"))
+    removals = list(pairs("remove_links", "path", "target"))
+    projects = [relative_path(root, value) for value in plan.get("projects", [])]
+    endpoints = [path for pair in moves for path in pair] + [path for path, _ in removals]
+    for i, path in enumerate(endpoints):
+        if within(manifest, path) or any(within(path, other) or within(other, path) for other in endpoints[:i]):
+            raise ValueError(f"整理路径重复、重叠或包含清单：{path.relative_to(root)}")
+
+    registered = [relative_path(root, path) for path in os.environ.get("SKEIN_ORGANIZE_REGISTERED", "").splitlines() if path and path != "."]
+    protected = [Path(path).resolve() for path in os.environ.get("SKEIN_ORGANIZE_PROTECTED", "").splitlines() if path]
+    protected = [path for path in protected if within(path, root)]
+    for path in endpoints + projects:
+        if any(within(path, item) or within(item, path) for item in protected):
+            raise ValueError(f"整理路径与工作区私有运行数据重叠：{path.relative_to(root)}")
+    for source, target in moves:
+        if not exists(source) or linked(source):
+            raise ValueError(f"迁移源须为实际文件或目录：{source.relative_to(root)}")
+        if any(within(project, source) for project in registered):
+            raise ValueError(f"{source.relative_to(root)} 已关联项目索引；迁移前须核对其路由和锚点")
+        if source.is_dir():
+            def traversal_error(error):
+                raise error
+
+            for folder, dirs, files in os.walk(source, onerror=traversal_error):
+                at = Path(folder)
+                if "AGENTS.local.md" in files or ".git" in files or (at / ".git/worktrees").is_dir():
+                    raise ValueError(f"目录含独立路由或关联工作树：{at.relative_to(root)}")
+                dirs[:] = [name for name in dirs if name != ".git" and not linked(at / name)]
+        if exists(target) and (not linked(target) or target.resolve(strict=True) != source):
+            raise ValueError(f"目标已存在：{target.relative_to(root)}")
+    for link, target in removals:
+        if (not exists(link) or not linked(link) or not exists(target) or linked(target) or
+                link.resolve(strict=True) != target or any(within(target, source) for source, _ in moves)):
+            raise ValueError(f"旧链接与清单目标不符：{link.relative_to(root)}")
+    for project in projects:
+        parts = project.relative_to(root).parts
+        excluded = {"_tmp", "tmp", "archive", "archives", "归档", "worktrees", "node_modules", "venv", "dist", "build", "target"}
+        if (len(parts) > 2 or any(part.startswith(".") or part in excluded or "|" in part or "`" in part for part in parts) or
+                (exists(project) and (linked(project) or not project.is_dir())) or
+                any(within(project, source) for source, _ in moves) or
+                any(within(project, other) or within(other, project) for other in projects if other != project)):
+            raise ValueError(f"无法登记本地项目：{project.relative_to(root)}")
+    if len(set(projects)) != len(projects):
+        raise ValueError("项目目录重复")
+    return moves, removals, projects
+
+
+def apply_actions(root, manifest, actions):
+    moves, removals, projects = actions
+    lock = root / ".skein-organize.lock"
+    lock.mkdir()
+    undo = []
+    created = []
+    initialized = []
+    parked = []
+
+    def make_dir(path):
+        if not path.is_dir():
+            make_dir(path.parent)
+            path.mkdir()
+            created.append(path)
+
+    def rename(source, target):
+        if exists(target):
+            raise ValueError(f"目标已被占用：{target.relative_to(root)}")
+        source.rename(target)
+        undo.append((target, source))
+
+    def park(link, source):
+        if not linked(link) or link.resolve(strict=True) != source:
+            raise ValueError(f"操作前链接发生变化：{link.relative_to(root)}")
+        saved = lock / str(len(parked))
+        rename(link, saved)
+        parked.append(saved)
+
+    try:
+        if read_actions(root, manifest) != actions:
+            raise ValueError("预览后清单发生变化，请重新核对")
+        for link, source in removals:
+            park(link, source)
+        for source, target in moves:
+            make_dir(target.parent)
+            if exists(target):
+                park(target, source)
+            rename(source, target)
+        for path in projects:
+            if not (path / ".git").exists():
+                make_dir(path)
+                initialized.append(path / ".git")
+                subprocess.run(["git", "-C", str(path), "init", "-q"], check=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        for directory in reversed(initialized):
+            if directory.is_dir() and not linked(directory) and within(directory.resolve(), root):
+                shutil.rmtree(directory)
+        for current, original in reversed(undo):
+            if exists(original):
+                raise ValueError(f"回滚目标已被占用；暂存目录：{lock}")
+            current.rename(original)
+        for path in reversed(created):
+            path.rmdir()
+        lock.rmdir()
+        raise
+    for saved in parked:
+        remove_link(saved)
+    lock.rmdir()
+
+
+try:
+    root, manifest = (Path(value).resolve(strict=True) for value in sys.argv[1:3])
+    mode = sys.argv[3]
+    actions = read_actions(root, manifest)
+    moves, removals, projects = actions
+    for source, target in moves:
+        print(f"MOVE\t{source.relative_to(root)}\t{target.relative_to(root)}")
+    for link, target in removals:
+        print(f"REMOVE_LINK\t{link.relative_to(root)}\t{target.relative_to(root)}")
+    for path in projects:
+        print(f"PROJECT\t{path.relative_to(root)}")
+    if mode == "apply":
+        apply_actions(root, manifest, actions)
+    print(f"ORGANIZE: {mode.upper()} ({len(moves)} 项移动，{len(removals)} 个旧链接，{len(projects)} 个项目入口)")
+except (OSError, ValueError, subprocess.SubprocessError) as exc:
+    sys.exit(f"[HANDOFF_GAP] 整理失败：{exc}")
+PY
+}
+
+refresh_workspace_index() {
+  local scope="$1" kb="$2" name="$3" repo_list="$4" rel
+  local idx="$kb/facts/projects/INDEX.md"
+  if [ -n "$repo_list" ]; then
+    local tmp="$idx.$$.tmp" additions="$idx.$$.rows" rows index_has_library_column=0
+    rows="$(project_index_rows "$idx")"
+    if [ -f "$idx" ] && awk -F'|' '/^\|---/ && NF == 7 { found=1 } END { exit !found }' "$idx"; then
+      index_has_library_column=1
+    fi
+    {
+      while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if [[ $'\n'"$rows" == *$'\n'"$rel"$'\t'* ]]; then continue; fi
+        local base file
+        if [ "$rel" = "." ]; then base="$name"; else base="$(basename "$rel")"; fi
+        file="${base}.md"
+        if [ "$index_has_library_column" -eq 1 ]; then
+          printf '| `%s` | `%s` | %s | %s | TODO |\n' "$base" "$rel" '待确认' "$file"
+        else
+          printf '| `%s` | `%s` | %s | TODO |\n' "$base" "$rel" "$file"
+        fi
+      done <<< "$repo_list"
+    } > "$additions"
+    if [ ! -s "$idx" ]; then
+      {
+        printf '# 项目档案索引\n\n'
+        printf '> 接手时只读当前子项目对应档案，禁止全读。\n\n'
+        printf '| 仓 | 相对路径 | 档案 | 状态 |\n'
+        printf '|---|---|---|---|\n'
+        cat "$additions"
+      } > "$tmp"
+    elif [ -s "$additions" ]; then
+      awk 'NR==FNR { rows=rows $0 ORS; next }
+        seen && !added && $0 !~ /^\|/ { printf "%s", rows; added=1 }
+        /^\|[[:space:]]*---/ { seen=1 }
+        { print }
+        END { if (!added) printf "%s", rows }' "$additions" "$idx" > "$tmp"
+    fi
+    rm -f "$additions"
+    if [ -f "$tmp" ]; then
+      mv -f "$tmp" "$idx"
+      generated+=(facts/projects/INDEX.md)
+    fi
+  fi
+
+  local map_written=0
+  cmd_map --workspace "$scope" --kb "$kb" >/dev/null
+  if [ "$map_written" -eq 1 ]; then
+    generated+=(facts/workspace-map.md)
+  fi
+  if [ "${#generated[@]}" -gt 0 ]; then
+    git -C "$kb" -c core.autocrlf=false add -- "${generated[@]}"
+    if ! git -C "$kb" diff --cached --quiet -- "${generated[@]}"; then
+      git -C "$kb" -c core.autocrlf=false -c user.name=skein -c user.email=skein@local \
+        commit -q --only -m "kb: init or refresh index" -- "${generated[@]}"
+    fi
+  fi
+
+}
+
 cmd_init() {
-  local workspace="" data_home="" init_git=0 with_trae=0 adopt_existing=0 update_rules=0 plan=0
+  local workspace="" data_home="" organize_file="" init_git=0 with_trae=0 adopt_existing=0 update_rules=0 plan=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --workspace)      [ $# -ge 2 ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
@@ -291,9 +565,10 @@ cmd_init() {
       --adopt-existing) adopt_existing=1; shift ;;
       --update-rules)   update_rules=1; shift ;;
       --plan)           plan=1; shift ;;
+      --organize)       [ $# -ge 2 ] || die "缺 --organize 清单"; organize_file="$2"; shift 2 ;;
       -h|--help)
         cat <<'EOF'
-用法：skein-cli init [--workspace <目录>] [--data <数据家>] [--git-init] [--trae] [--adopt-existing] [--update-rules] [--plan]
+用法：skein-cli init [--workspace <目录>] [--data <数据家>] [--git-init] [--trae] [--adopt-existing] [--update-rules] [--plan] [--organize <JSON清单>]
   --workspace       工作区根目录（默认当前目录）
   --data            私有数据目录根（默认 ~/skein-data 或 $SKEIN_DATA_HOME）
   --git-init        若工作区根尚非 Git 仓且内部无子仓，则自动执行 git init
@@ -301,6 +576,7 @@ cmd_init() {
   --adopt-existing  就地收编已有老数据目录（默认保留 AGENTS.md 原有 skein-rules 块不覆盖）
   --update-rules    显式替换 AGENTS.md 中已有的 skein-rules 块（替换前自动备份到 backups/）
   --plan            只预览仓库候选、已记录的项目归属线索和待分类顶层文件
+  --organize        校验并应用已确认的整理清单；和 --plan 同用时只预览
 EOF
         exit 0 ;;
       *) die "未知参数：$1" ;;
@@ -314,6 +590,11 @@ EOF
   name="$(basename "$scope")"
 
   local nested="" f rel repo_list route_kind path
+  if [ -n "$organize_file" ]; then
+    organize_apply_plan "$scope" "$organize_file" preview || return 1
+  elif [ "$plan" -eq 0 ] && [ ! -f "$scope/AGENTS.local.md" ]; then
+    cmd_init --workspace "$scope" --plan || return 1
+  fi
   repo_list="$(discover_projects "$scope")"
   while IFS= read -r -d '' f; do
     rel="${f#"$scope"/}"
@@ -516,6 +797,10 @@ EOF
 EOF
   fi
 
+  if [ -n "$organize_file" ]; then
+    organize_apply_plan "$scope" "$organize_file" apply || return 1
+    repo_list="$(discover_projects "$scope")"
+  fi
   if [ -z "$repo_list" ] && [ "$init_git" -eq 1 ]; then
     git -C "$scope" init -q
     grep -qxF '/AGENTS.local.md' "$scope/.gitignore" 2>/dev/null || printf '\n/AGENTS.local.md\n' >> "$scope/.gitignore"
@@ -523,61 +808,7 @@ EOF
     say "已为纯文档/非 Git 工作区初始化 Git 仓"
   fi
 
-  local idx="$kb/facts/projects/INDEX.md"
-  if [ -n "$repo_list" ]; then
-    local tmp="$idx.$$.tmp" additions="$idx.$$.rows" rows index_has_library_column=0
-    rows="$(project_index_rows "$idx")"
-    if [ -f "$idx" ] && awk -F'|' '/^\|---/ && NF == 7 { found=1 } END { exit !found }' "$idx"; then
-      index_has_library_column=1
-    fi
-    {
-      while IFS= read -r rel; do
-        [ -n "$rel" ] || continue
-        if [[ $'\n'"$rows" == *$'\n'"$rel"$'\t'* ]]; then continue; fi
-        local base file
-        if [ "$rel" = "." ]; then base="$name"; else base="$(basename "$rel")"; fi
-        file="${base}.md"
-        if [ "$index_has_library_column" -eq 1 ]; then
-          printf '| `%s` | `%s` | %s | %s | TODO |\n' "$base" "$rel" '待确认' "$file"
-        else
-          printf '| `%s` | `%s` | %s | TODO |\n' "$base" "$rel" "$file"
-        fi
-      done <<< "$repo_list"
-    } > "$additions"
-    if [ ! -s "$idx" ]; then
-      {
-        printf '# 项目档案索引\n\n'
-        printf '> 接手时只读当前子项目对应档案，禁止全读。\n\n'
-        printf '| 仓 | 相对路径 | 档案 | 状态 |\n'
-        printf '|---|---|---|---|\n'
-        cat "$additions"
-      } > "$tmp"
-    elif [ -s "$additions" ]; then
-      awk 'NR==FNR { rows=rows $0 ORS; next }
-        seen && !added && $0 !~ /^\|/ { printf "%s", rows; added=1 }
-        /^\|[[:space:]]*---/ { seen=1 }
-        { print }
-        END { if (!added) printf "%s", rows }' "$additions" "$idx" > "$tmp"
-    fi
-    rm -f "$additions"
-    if [ -f "$tmp" ]; then
-      mv -f "$tmp" "$idx"
-      generated+=(facts/projects/INDEX.md)
-    fi
-  fi
-
-  local map_written=0
-  cmd_map --workspace "$scope" --kb "$kb" >/dev/null
-  if [ "$map_written" -eq 1 ]; then
-    generated+=(facts/workspace-map.md)
-  fi
-  if [ "${#generated[@]}" -gt 0 ]; then
-    git -C "$kb" -c core.autocrlf=false add -- "${generated[@]}"
-    if ! git -C "$kb" diff --cached --quiet -- "${generated[@]}"; then
-      git -C "$kb" -c core.autocrlf=false -c user.name=skein -c user.email=skein@local \
-        commit -q --only -m "kb: init or refresh index" -- "${generated[@]}"
-    fi
-  fi
+  refresh_workspace_index "$scope" "$kb" "$name" "$repo_list"
 
   local has_aimem="未安装" has_kanban="未安装" has_qmd="未安装"
   command -v ai-memory >/dev/null 2>&1 && has_aimem="已就绪"
@@ -589,6 +820,38 @@ EOF
   say "数据：$(wp "$d")"
   say "外部工具：ai-memory=$has_aimem | kanban-md=$has_kanban | qmd=$has_qmd"
   say "下一步：为确认纳入范围的活跃子仓写最小档案（≤2KB），然后跑 skein-cli check --strict 验收，建完即卸载 skein-init。"
+}
+
+cmd_organize() {
+  local scope="$(pwd -P)" manifest="" mode=preview kb="" generated=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --workspace) [ $# -ge 2 ] || die "缺 --workspace"; scope="$2"; shift 2 ;;
+      --manifest|--apply)
+        [ $# -ge 2 ] && [ -z "$manifest" ] || die "只指定一份整理清单"
+        [ "$1" != --apply ] || mode=apply
+        manifest="$2"; shift 2 ;;
+      -h|--help)
+        say '用法：skein-cli organize [--workspace <目录>] [--manifest <JSON清单> | --apply <JSON清单>]'
+        say '无清单时预览工作区；--manifest 校验并预览；--apply 应用已确认的清单。'
+        return ;;
+      *) die "未知参数：$1" ;;
+    esac
+  done
+  scope="$(cd "$scope" && pwd -P)" || gap "工作区目录不存在"
+  if [ -z "$manifest" ]; then
+    cmd_init --workspace "$scope" --plan
+    return
+  fi
+  if [ "$mode" = apply ] && [ -f "$scope/AGENTS.local.md" ]; then
+    kb="$(kv "$scope/AGENTS.local.md" kb || true)"
+    [ -n "$kb" ] && is_repo_root "$kb" || gap "现有工作区缺少可更新的本地知识库"
+    [ -z "$(git -C "$kb" remote)" ] || gap "知识库须保持离线"
+  fi
+  organize_apply_plan "$scope" "$manifest" "$mode" || return 1
+  if [ -n "$kb" ]; then
+    refresh_workspace_index "$scope" "$kb" "$(basename "$scope")" "$(discover_projects "$scope")"
+  fi
 }
 
 cmd_map() {
@@ -1469,6 +1732,7 @@ SUB="${1:-help}"
 shift || true
 case "$SUB" in
   init)     cmd_init "$@" ;;
+  organize) cmd_organize "$@" ;;
   projects) cmd_projects "$@" ;;
   map)      cmd_map "$@" ;;
   mark)     cmd_mark "$@" ;;
@@ -1485,6 +1749,7 @@ skein-cli v2.0.9 — Skein 机械操作单命令封装层
 
 子命令：
   init       初始化工作区和项目索引；--plan 只预览项目及文件归属候选
+  organize   预览工作区或应用已确认的整理清单，已有库会刷新项目索引
   projects   列出项目接手进度，认领或释放接手记录（projects --help）
   map        刷新工作区顶层机械地图
   mark       写前最小留痕（创建/复用任务锚点，更新用 note）

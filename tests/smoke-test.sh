@@ -37,6 +37,52 @@ git -C "$WS/sub-beta" -c user.name=t -c user.email=t@local commit --allow-empty 
 [ -f "$DATA/测试工作区/kb/facts/workspace-map.md" ] || fail "未生成工作区地图"
 ok "中文路径建库、路由、地图、索引与 TRAE 规则生成成功"
 
+ORGANIZE_WS="$TMP/整理工作区"
+mkdir -p "$ORGANIZE_WS/旧资料" "$ORGANIZE_WS/网络项目"
+printf '保留资料\n' > "$ORGANIZE_WS/旧资料/说明.md"
+printf '旧文件\n' > "$ORGANIZE_WS/散落笔记.md"
+py="$(command -v python3 || command -v python)"
+"$py" -X utf8 - "$ORGANIZE_WS" <<'PY'
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+(root / "网络项目/资料").symlink_to(root / "旧资料", target_is_directory=True)
+(root / "旧入口.md").symlink_to(root / "散落笔记.md")
+PY
+organize_plan="$TMP/organize.json"
+cat > "$organize_plan" <<'JSON'
+{
+  "moves": [{"from":"旧资料","to":"网络项目/资料"}],
+  "remove_links": [{"path":"旧入口.md","target":"散落笔记.md"}],
+  "projects": ["网络项目"]
+}
+JSON
+preview="$("$CLI" init --workspace "$ORGANIZE_WS" --plan --organize "$organize_plan")"
+grep -qF 'ORGANIZE: PREVIEW' <<< "$preview" || fail "建库预览未显示整理清单"
+[ -L "$ORGANIZE_WS/网络项目/资料" ] && [ ! -e "$ORGANIZE_WS/AGENTS.local.md" ] || fail "整理预览写入了工作区"
+"$CLI" init --workspace "$ORGANIZE_WS" --data "$DATA" --organize "$organize_plan" >/dev/null
+[ -f "$ORGANIZE_WS/网络项目/资料/说明.md" ] && [ ! -L "$ORGANIZE_WS/网络项目/资料" ] && [ ! -e "$ORGANIZE_WS/旧资料" ] || fail "建库未用实际资料取代旧链接"
+[ -f "$ORGANIZE_WS/散落笔记.md" ] && [ ! -L "$ORGANIZE_WS/旧入口.md" ] || fail "移除旧入口影响了实际文件"
+org_index="$DATA/整理工作区/kb/facts/projects/INDEX.md"
+grep -qF '网络项目.md | TODO' "$org_index" || fail "整理后的项目未进建库索引"
+cat > "$organize_plan" <<'JSON'
+{"moves":[{"from":"散落笔记.md","to":"另一个项目/笔记.md"}],"projects":["另一个项目"]}
+JSON
+"$CLI" organize --workspace "$ORGANIZE_WS" --apply "$organize_plan" >/dev/null
+grep -qF '另一个项目.md | TODO' "$org_index" || fail "独立整理未刷新已有库项目索引"
+[ -f "$ORGANIZE_WS/另一个项目/笔记.md" ] && [ ! -e "$ORGANIZE_WS/散落笔记.md" ] || fail "独立整理未移动文件实体"
+cat > "$organize_plan" <<'JSON'
+{"moves":[{"from":"另一个项目/笔记.md","to":"待整理.md"},{"from":"网络项目/资料/说明.md","to":"另一个项目/笔记.md"}]}
+JSON
+if "$CLI" organize --workspace "$ORGANIZE_WS" --apply "$organize_plan" >/dev/null 2>&1; then fail "整理接受了重叠和已占用的路径"; fi
+[ -f "$ORGANIZE_WS/另一个项目/笔记.md" ] && [ ! -e "$ORGANIZE_WS/待整理.md" ] || fail "非法清单导致部分移动"
+cat > "$organize_plan" <<'JSON'
+{"moves":[{"from":"网络项目","to":"重命名的项目"}]}
+JSON
+if "$CLI" organize --workspace "$ORGANIZE_WS" --apply "$organize_plan" >/dev/null 2>&1; then fail "整理搬动了已关联索引的项目"; fi
+[ -d "$ORGANIZE_WS/网络项目/.git" ] && [ ! -e "$ORGANIZE_WS/重命名的项目" ] || fail "已有项目路径受到无效清单影响"
+ok "建库与独立整理共用预览、实体迁移、旧链接清理和项目登记"
+
 # An existing independent project belongs in the parent catalogue without sharing its notes.
 HANDOFF_WS="$TMP/交接工作区"
 mkdir -p "$HANDOFF_WS/子 项目" "$HANDOFF_WS/_tmp/弃用副本"
