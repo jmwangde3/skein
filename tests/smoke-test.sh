@@ -498,6 +498,49 @@ else
   done
 fi
 ok "补送按工作区启用，失败/超时保留接手包"
+# 26. v2.1.0 回归：单项目跳过锁（SINGLE）、--takeover 直接接管、EXCLUDED 幽灵占用清理与 v1 六列索引兼容
+V21_WS="$TMP/v21-ws"
+V21_DATA="$TMP/v21-data"
+mkdir -p "$V21_WS/p1" "$V21_WS/p2"
+git -C "$V21_WS/p1" init -q && git -C "$V21_WS/p1" -c user.name=t -c user.email=t@local commit --allow-empty -q -m "p1"
+git -C "$V21_WS/p2" init -q && git -C "$V21_WS/p2" -c user.name=t -c user.email=t@local commit --allow-empty -q -m "p2"
+"$CLI" init --workspace "$V21_WS" --data "$V21_DATA" >/dev/null
+V21_IDX="$V21_DATA/v21-ws/kb/facts/projects/INDEX.md"
+# 模拟旧版 v1 带「基线 HEAD」末列的 6 列索引，且仅有 1 个 READY 项目
+cat > "$V21_IDX" <<'V1EOF'
+# 项目档案索引
+
+| 仓 | 相对路径 | 档案 | 状态 | 基线 HEAD |
+|---|---|---|---|---|
+| `p1` | `p1` | `p1.md` | READY | abc1234 |
+| `p2` | `p2` | `p2.md` | TODO | - |
+V1EOF
+single_list="$(cd "$V21_WS" && "$CLI" projects list)"
+grep -qF 'PROJECT_HANDOFF: SINGLE (p1)' <<< "$single_list" || fail "单项目或 v1 六列索引识别失败：$single_list"
+# 开启第 2 个 READY 项目，验证 --takeover 直接接管与时长展示
+sed -i.bak 's/| `p2` | `p2` | `p2.md` | TODO | - |/| `p2` | `p2` | `p2.md` | READY | def5678 |/' "$V21_IDX" && rm -f "$V21_IDX.bak"
+(cd "$V21_WS" && "$CLI" projects claim p1 --session sess-a >/dev/null)
+list_two="$(cd "$V21_WS" && "$CLI" projects list --session sess-b)"
+grep -qE '^CLAIMED	p1	[0-9a-f]+	' <<< "$list_two" || fail "多项目列表未展示认领状态与时长"
+if (cd "$V21_WS" && "$CLI" projects claim p1 --session sess-b >/dev/null 2>&1); then fail "未加 --takeover 不应抢占"; fi
+(cd "$V21_WS" && "$CLI" projects claim p1 --session sess-b --takeover >/dev/null)
+list_after="$(cd "$V21_WS" && "$CLI" projects list --session sess-b)"
+grep -qE '^OWNED	p1	' <<< "$list_after" || fail "--takeover 接管未生效"
+# 把 p1 标为 EXCLUDED 后验证幽灵占用可见且可释放
+sed -i.bak 's/| `p1` | `p1` | `p1.md` | READY | abc1234 |/| `p1` | `p1` | `p1.md` | EXCLUDED | abc1234 |/' "$V21_IDX" && rm -f "$V21_IDX.bak"
+# 项目退到单项目模式后，仍能找回并释放旧记录。
+ghost_list="$(cd "$V21_WS" && "$CLI" projects list --session sess-c)"
+grep -qF 'PROJECT_HANDOFF: SINGLE (p2)' <<< "$ghost_list" || fail "剩余的单项目未走直接接手"
+grep -qE $'^CLAIMED_EXCLUDED\tp1\t' <<< "$ghost_list" || fail "单项目模式隐藏了 EXCLUDED 残留占用"
+ghost_receipt="$(awk -F'\t' '$1=="CLAIMED_EXCLUDED" && $2=="p1" {print $3}' <<< "$ghost_list")"
+(cd "$V21_WS" && "$CLI" projects release p1 --session sess-c --stopped "$ghost_receipt" >/dev/null)
+# 新增项目写回旧表时，状态列和末尾的基线列都应保留。
+mkdir -p "$V21_WS/p3"
+git -C "$V21_WS/p3" init -q && git -C "$V21_WS/p3" -c user.name=t -c user.email=t@local commit --allow-empty -q -m "p3"
+"$CLI" init --workspace "$V21_WS" --data "$V21_DATA" >/dev/null
+grep -qF '| `p3` | `p3` | p3.md | TODO | - |' "$V21_IDX" || fail "刷新旧索引时状态列错位"
+ok "单项目跳过锁、--takeover 直接接管、EXCLUDED 幽灵占用清理与 v1 六列索引兼容通过"
+
 # 13. 技能 references 引用完整性校验（防止悬空引用）
 for sk in "$ROOT"/skills/*/SKILL.md; do
   dir="$(dirname "$sk")"

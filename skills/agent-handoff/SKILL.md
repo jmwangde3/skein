@@ -13,11 +13,14 @@ description: 跨 Agent 接手、返场（A→B→A）或冷启动上手时加载
 
 ## 接手三步（单命令优先）
 
-在工作区根接手，先读 `AGENTS.local.md`，再跑 `skein-cli projects list`：
+在工作区根接手，先读 `AGENTS.local.md`，再跑 `skein-cli projects list`。
 
-- 若有 `OWNED`，沿用本会话项目；多项目工作区只把 `AVAILABLE` 列给用户选择。只剩一个也列出供确认；只有一个已登记项目的工作区可直接恢复。
-- `ALL_CLAIMED` 且没有 `OWNED` 时，告知用户全部项目已被接手。需要换人时，原会话可从工作区根执行 `skein-cli projects release <路径>`；原会话不可用时，核实已停写并经用户确认后，用 `release <路径> --stopped <当前接手凭据>`。
-- 有所选项目时，任务查询用 `skein-cli resume --project <相对路径>`；后续 `--id` 或 `--full` 同样带 `--project`。通过下面两项闸门后，先执行 `skein-cli projects claim <相对路径>`，成功才开工；若被其他会话抢先接手，刷新候选。`NO_REGISTERED` 沿用下方单项目接手流程。
+- `NO_REGISTERED` 时直接执行 `skein-cli resume`。`SINGLE` 时从工作区根执行 `skein-cli resume --project <列出的相对路径>`，跳过项目认领。
+- 多项目工作区（≥2 个已登记项目）：
+  - 若有 `OWNED`，沿用本会话项目。否则列出 `AVAILABLE` 供用户选择。用户明确要换人时，再核对对应的 `CLAIMED` 项目及其认领时长。
+  - 选定 `AVAILABLE` 项目 → `skein-cli resume --project <相对路径>` 通过闸门后执行 `skein-cli projects claim <相对路径>` 开工。
+  - 用户明确要接手某个 `CLAIMED` 项目，且已确认原会话停止写入时，先用 `skein-cli resume --project <相对路径>` 核对现场，通过下方两项闸门后执行 `skein-cli projects claim <相对路径> --takeover`。
+  - 仅在需手动归还项目时跑 `skein-cli projects release <路径>`（原会话不可用且只想释放不接管时用 `--stopped <凭据>`）。
 - 同一个会话连续使用同一个稳定会话标识。CLI 自动使用 `SKEIN_SESSION_ID` 或 Codex 的 `CODEX_THREAD_ID`。其他客户端可传 `--session <标识>`；没有客户端标识时，本次会话生成一次 UUID 并在后续 `projects` 调用中复用。在已登记的子项目目录发起接手时，从所属工作区根执行同一流程，只处理该子项目。
 
 1. **运行 1 条汇总命令**（禁止手动拼一串 git/目录查询）：

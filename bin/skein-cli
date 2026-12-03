@@ -6,7 +6,7 @@
 set -euo pipefail
 shopt -s nullglob
 
-VERSION="2.0.9"
+VERSION="2.1.0"
 
 die() { printf '[SKEIN_ERR] %s\n' "$*" >&2; exit 2; }
 gap() { printf '[HANDOFF_GAP] %s\n' "$*" >&2; exit 1; }
@@ -134,12 +134,25 @@ independent_project_route() {
 project_index_rows() {
   local index="$1"
   [ -f "$index" ] || return 0
-  awk -F'|' '/^\| `/ && NF >= 6 {
-    path=$3; status=$(NF-1);
-    gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", path);
-    gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", status);
-    if (length(path)) printf "%s\t%s\n", path, status;
-  }' "$index"
+  awk -F'|' '
+    !header_done && /^\|/ && !/^\| `/ {
+      for (i = 2; i < NF; i++) {
+        col = $i; gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", col);
+        if (col == "状态") status_col = i;
+        if (col == "相对路径") path_col = i;
+      }
+      if (status_col || path_col) header_done = 1;
+      next;
+    }
+    /^\| `/ && NF >= 6 {
+      pc = path_col ? path_col : 3;
+      sc = status_col ? status_col : (NF - 1);
+      path = $pc; status = $sc;
+      gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", path);
+      gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", status);
+      if (length(path)) printf "%s\t%s\n", path, status;
+    }
+  ' "$index"
 }
 
 current_repo_info() {
@@ -302,7 +315,7 @@ organize_apply_plan() {
     done
   fi
   SKEIN_ORGANIZE_REGISTERED="$registered" SKEIN_ORGANIZE_PROTECTED="$protected" \
-    "$py" -X utf8 - "$(wp "$scope")" "$manifest" "$mode" <<'PY'
+    "$py" -X utf8 - "$(wp "$scope")" "$(wp "$manifest")" "$mode" <<'PY'
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -498,10 +511,12 @@ refresh_workspace_index() {
   local scope="$1" kb="$2" name="$3" repo_list="$4" rel
   local idx="$kb/facts/projects/INDEX.md"
   if [ -n "$repo_list" ]; then
-    local tmp="$idx.$$.tmp" additions="$idx.$$.rows" rows index_has_library_column=0
+    local tmp="$idx.$$.tmp" additions="$idx.$$.rows" rows layout=standard
     rows="$(project_index_rows "$idx")"
-    if [ -f "$idx" ] && awk -F'|' '/^\|---/ && NF == 7 { found=1 } END { exit !found }' "$idx"; then
-      index_has_library_column=1
+    if [ -f "$idx" ]; then
+      layout="$(awk -F'|' '/^\|/ && /相对路径/ && /状态/ && NF == 7 {
+        print ($(NF-1) ~ /基线/ ? "legacy" : "library"); exit
+      }' "$idx")"
     fi
     {
       while IFS= read -r rel; do
@@ -510,11 +525,11 @@ refresh_workspace_index() {
         local base file
         if [ "$rel" = "." ]; then base="$name"; else base="$(basename "$rel")"; fi
         file="${base}.md"
-        if [ "$index_has_library_column" -eq 1 ]; then
-          printf '| `%s` | `%s` | %s | %s | TODO |\n' "$base" "$rel" '待确认' "$file"
-        else
-          printf '| `%s` | `%s` | %s | TODO |\n' "$base" "$rel" "$file"
-        fi
+        case "$layout" in
+          legacy) printf '| `%s` | `%s` | %s | TODO | - |\n' "$base" "$rel" "$file" ;;
+          library) printf '| `%s` | `%s` | %s | %s | TODO |\n' "$base" "$rel" '待确认' "$file" ;;
+          *) printf '| `%s` | `%s` | %s | TODO |\n' "$base" "$rel" "$file" ;;
+        esac
       done <<< "$repo_list"
     } > "$additions"
     if [ ! -s "$idx" ]; then
@@ -982,7 +997,7 @@ workspace_inventory() {
   if [ -f "$idx" ]; then
     while IFS= read -r rel; do
       [ -n "$rel" ] && [ "$rel" != "." ] && repos+=("$SCOPE/$rel")
-    done < <(awk -F'|' '/^\| `/ { gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", $3); print $3 }' "$idx")
+    done < <(project_index_rows "$idx" | cut -f1)
   fi
   # Preserve discovery of older, standalone checkouts in this layout.
   for dir in "$SCOPE"/worktrees/*/; do repos+=("$dir"); done
@@ -1348,21 +1363,21 @@ registered_project_dir() {
 }
 
 cmd_projects() {
-  local action="${1:-list}" project="" session="${SKEIN_SESSION_ID:-${CODEX_THREAD_ID:-}}" stopped="" py owner dir locks parent
+  local action="${1:-list}" project="" session="${SKEIN_SESSION_ID:-${CODEX_THREAD_ID:-}}" stopped="" takeover=0 py owner dir locks parent
   [ $# -eq 0 ] || shift
   case "$action" in
     list) ;;
     claim|release) [ $# -gt 0 ] || die "缺项目相对路径"; project="$1"; shift ;;
-    -h|--help) say '用法：skein-cli projects [list|claim <路径>|release <路径>] [--session <会话标识>] [--stopped <接手凭据>]'; return ;;
+    -h|--help) say '用法：skein-cli projects [list|claim <路径> [--takeover]|release <路径>] [--session <会话标识>] [--stopped <接手凭据>]'; return ;;
     *) die "未知项目操作：$action" ;;
   esac
   while [ $# -gt 0 ]; do
     case "$1" in
-      --session) [ $# -ge 2 ] && [ -n "$2" ] || die "缺会话标识"; session="$2" ;;
-      --stopped) [ "$action" = release ] && [ $# -ge 2 ] && [ -n "$2" ] || die "--stopped 需要 release 及当前接手凭据"; stopped="$2" ;;
+      --session)  [ $# -ge 2 ] && [ -n "$2" ] || die "缺会话标识"; session="$2"; shift 2 ;;
+      --stopped)  [ "$action" = release ] && [ $# -ge 2 ] && [ -n "$2" ] || die "--stopped 需要 release 及当前接手凭据"; stopped="$2"; shift 2 ;;
+      --takeover) [ "$action" = claim ] || die "--takeover 仅用于 claim"; takeover=1; shift ;;
       *) die "未知参数：$1" ;;
     esac
-    shift 2
   done
   load_route
   [ "$PWD" -ef "$SCOPE" ] || gap "请在工作区根执行 projects"
@@ -1370,8 +1385,13 @@ cmd_projects() {
   [ -z "$parent" ] || gap "当前项目由 $(wp "$parent") 统一登记接手，请从该工作区根执行 projects"
   local catalog=() entry
   while IFS= read -r entry; do catalog+=("$entry"); done < <(project_catalog | sort -u)
-  if [ "$action" = list ] && [ "${#catalog[@]}" -eq 0 ]; then
-    say 'PROJECT_HANDOFF: NO_REGISTERED'
+  if [ "$action" = list ] && [ "${#catalog[@]}" -lt 2 ] && [ ! -f "$DATA_DIR/project-handoff.sqlite3" ]; then
+    if [ "${#catalog[@]}" -eq 0 ]; then
+      say 'PROJECT_HANDOFF: NO_REGISTERED'
+    else
+      say "PROJECT_HANDOFF: SINGLE (${catalog[0]})"
+      printf 'AVAILABLE\t%s\n' "${catalog[0]}"
+    fi
     return
   fi
   [ -n "$DATA_DIR" ] && [ -f "$DATA_DIR/.skein-scope" ] || gap "项目接手需要有效的 data_dir 和 .skein-scope"
@@ -1379,10 +1399,23 @@ cmd_projects() {
   [ -n "$owner" ] && [ "$owner" -ef "$SCOPE" ] || gap "项目接手状态目录归属与本工作区不符"
   if [ "$action" != list ]; then
     [ -n "$session" ] || die "缺少稳定会话标识，请用 --session 或 SKEIN_SESSION_ID"
-    # Owners can release a registration even if its checkout has since moved.
-    if [ "$action" = claim ] || [ -n "$stopped" ]; then
+    if [ "$action" = claim ]; then
       dir="$(registered_project_dir "$project")" || return 1
       if is_repo_root "$dir"; then
+        locks="$(check_bg_writers "$dir")" || gap "无法核对项目 Git 锁"
+        [ -z "$locks" ] || gap "项目仍有 Git 锁，请先核对写入状态：$project"
+      fi
+    elif [ -n "$stopped" ]; then
+      # Allow releasing ghost claims whose project was marked EXCLUDED; still check Git lock if directory exists.
+      case "/$project/" in
+        /./) dir="$SCOPE" ;;
+        *//*|*/../*|*/./*|*\\*|*:*) gap "无效的工作区相对项目路径：$project" ;;
+        *) dir="$SCOPE/$project" ;;
+      esac
+      if [ -d "$dir" ] && [ "$(cd "$dir" && pwd -P)" != "$dir" ]; then
+        gap "项目路径指向其他目录：$project"
+      fi
+      if [ -d "$dir" ] && is_repo_root "$dir"; then
         locks="$(check_bg_writers "$dir")" || gap "无法核对项目 Git 锁"
         [ -z "$locks" ] || gap "项目仍有 Git 锁，请先核对写入状态：$project"
       fi
@@ -1390,50 +1423,95 @@ cmd_projects() {
   fi
   py="$(command -v python3 || command -v python || true)"
   [ -n "$py" ] || gap "项目接手需要 Python 3（含 sqlite3）"
-  SKEIN_HANDOFF_SESSION="$session" "$py" -X utf8 - "$DATA_DIR/project-handoff.sqlite3" "$action" "$project" "$stopped" ${catalog[@]+"${catalog[@]}"} <<'PY'
-import os
+  SKEIN_HANDOFF_SESSION="$session" SKEIN_TAKEOVER="$takeover" "$py" -X utf8 - "$(wp "$DATA_DIR/project-handoff.sqlite3")" "$action" "$project" "$stopped" ${catalog[@]+"${catalog[@]}"} <<'PY'
+from contextlib import closing
+from datetime import datetime, timezone
 from hashlib import sha256
+import os
 from pathlib import Path
 import secrets
 import sqlite3
 import sys
-from contextlib import closing
 
 
-def handoff(database, action, project, stopped, catalog, owner):
+def ensure_schema(db):
+    db.execute("CREATE TABLE IF NOT EXISTS claims (project TEXT PRIMARY KEY, session TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL, claimed_at TEXT)")
+    cols = {row[1] for row in db.execute("PRAGMA table_info(claims)")}
+    if "claimed_at" not in cols:
+        db.execute("ALTER TABLE claims ADD COLUMN claimed_at TEXT")
+
+
+def format_age(iso_str):
+    if not iso_str:
+        return "时间未知"
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        age = max(0, int((datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds()))
+        if age < 60:
+            return f"{age}秒前"
+        if age < 3600:
+            return f"{age // 60}分钟前"
+        if age < 86400:
+            return f"{age // 3600}小时前"
+        return f"{age // 86400}天前"
+    except ValueError:
+        return iso_str
+
+
+def handoff(database, action, project, stopped, catalog, owner, takeover):
     if action == "list":
         claims = {}
         if database.exists():
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claims'").fetchone():
-                    claims = {path: (session, receipt) for path, session, receipt in db.execute("SELECT * FROM claims")}
+                    cols = {row[1] for row in db.execute("PRAGMA table_info(claims)")}
+                    if "claimed_at" in cols:
+                        rows = db.execute("SELECT project, session, receipt, claimed_at FROM claims")
+                    else:
+                        rows = ((p, s, r, "") for p, s, r in db.execute("SELECT project, session, receipt FROM claims"))
+                    claims = {p: (s, r, t or "") for p, s, r, t in rows}
         count = sum(path in claims for path in catalog)
-        state = "ALL_CLAIMED" if count == len(catalog) else "OPEN"
-        print(f"PROJECT_HANDOFF: {state} ({count}/{len(catalog)})")
+        if not catalog:
+            print("PROJECT_HANDOFF: NO_REGISTERED")
+        elif len(catalog) == 1:
+            print(f"PROJECT_HANDOFF: SINGLE ({catalog[0]})")
+        else:
+            state = "ALL_CLAIMED" if count == len(catalog) else "OPEN"
+            print(f"PROJECT_HANDOFF: {state} ({count}/{len(catalog)})")
         for path in catalog:
-            if path not in claims:
+            if len(catalog) == 1 or path not in claims:
                 print(f"AVAILABLE\t{path}")
                 continue
-            session, receipt = claims[path]
+            session, receipt, claimed_at = claims[path]
             label = "OWNED" if session == owner else "CLAIMED"
-            print(f"{label}\t{path}\t{receipt}")
+            print(f"{label}\t{path}\t{receipt}\t{format_age(claimed_at)}")
+        # Surface ghost claims whose project left READY/PARTIAL so they can be released cleanly.
+        for path, (session, receipt, claimed_at) in sorted(claims.items()):
+            if path not in catalog:
+                label = "OWNED_EXCLUDED" if session == owner else "CLAIMED_EXCLUDED"
+                print(f"{label}\t{path}\t{receipt}\t{format_age(claimed_at)}")
         return
 
     if action == "release" and not database.exists():
         raise ValueError("没有可释放的接手记录")
     with closing(sqlite3.connect(database, isolation_level=None, timeout=5.0)) as db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("CREATE TABLE IF NOT EXISTS claims (project TEXT PRIMARY KEY, session TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL)")
+        ensure_schema(db)
         claim = db.execute("SELECT session, receipt FROM claims WHERE project = ?", (project,)).fetchone()
         if action == "claim":
-            if claim and claim[0] != owner:
-                raise ValueError("项目已被其他会话接手，请刷新候选列表")
+            if claim and claim[0] != owner and not takeover:
+                raise ValueError("项目已被其他会话接手；确认对方已停写后可加 --takeover 直接接管，或刷新候选列表")
             existing = db.execute("SELECT project FROM claims WHERE session = ?", (owner,)).fetchone()
             if existing and existing[0] != project:
                 raise ValueError(f"当前会话已接手 {existing[0]}")
-            receipt = claim[1] if claim else secrets.token_hex(8)
-            if not claim:
-                db.execute("INSERT INTO claims VALUES (?, ?, ?)", (project, owner, receipt))
+            now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if claim and claim[0] == owner:
+                receipt = claim[1]
+                db.execute("UPDATE claims SET claimed_at = COALESCE(claimed_at, ?) WHERE project = ?", (now_utc, project))
+            else:
+                receipt = secrets.token_hex(8)
+                db.execute("DELETE FROM claims WHERE project = ?", (project,))
+                db.execute("INSERT INTO claims (project, session, receipt, claimed_at) VALUES (?, ?, ?, ?)", (project, owner, receipt, now_utc))
             result = f"OWNED\t{project}\t{receipt}"
         else:
             if not claim or (stopped and claim[1] != stopped) or (not stopped and claim[0] != owner):
@@ -1447,8 +1525,9 @@ def handoff(database, action, project, stopped, catalog, owner):
 try:
     filename, action, project, stopped, *catalog = sys.argv[1:]
     session = os.environ.get("SKEIN_HANDOFF_SESSION", "")
+    takeover = os.environ.get("SKEIN_TAKEOVER", "0") == "1"
     owner = sha256(session.encode("utf-8")).hexdigest() if session else ""
-    handoff(Path(filename).resolve(), action, project, stopped, catalog, owner)
+    handoff(Path(filename).resolve(), action, project, stopped, catalog, owner, takeover)
 except (ValueError, OSError, sqlite3.Error) as exc:
     sys.exit(f"[HANDOFF_GAP] {exc}")
 PY
@@ -1745,7 +1824,7 @@ case "$SUB" in
   -v|--version) say "skein-cli $VERSION" ;;
   -h|--help|help)
     cat <<'EOF'
-skein-cli v2.0.9 — Skein 机械操作单命令封装层
+skein-cli v2.1.0 — Skein 机械操作单命令封装层
 
 子命令：
   init       初始化工作区和项目索引；--plan 只预览项目及文件归属候选
