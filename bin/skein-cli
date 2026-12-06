@@ -6,7 +6,7 @@
 set -euo pipefail
 shopt -s nullglob
 
-VERSION="2.1.0"
+VERSION="2.1.1"
 
 die() { printf '[SKEIN_ERR] %s\n' "$*" >&2; exit 2; }
 gap() { printf '[HANDOFF_GAP] %s\n' "$*" >&2; exit 1; }
@@ -989,6 +989,39 @@ PY
   fi
 }
 
+anchor_age_tag() {
+  local file="$1" updated py=""
+  updated="$(kv "$file" updated_at || true)"
+  if command -v python3 >/dev/null 2>&1; then py=python3
+  elif command -v python >/dev/null 2>&1; then py=python; fi
+  if [ -n "$py" ]; then
+    PYTHONIOENCODING=utf-8 "$py" - "$(wp "$file")" "$updated" <<'PY' 2>/dev/null || printf '%s' "${updated:-时间未知}"
+from datetime import datetime
+import os, sys, time
+path, updated = sys.argv[1:]
+try:
+    ts = datetime.fromisoformat(updated.replace("Z", "+00:00")).timestamp()
+    disp = updated[:16].replace("T", " ")
+except (ValueError, OverflowError, OSError):
+    ts = os.path.getmtime(path)
+    disp = "mtime估算"
+age = max(0, int(time.time() - ts))
+if age < 60:
+    label = f"{age}秒前"
+elif age < 3600:
+    label = f"{age // 60}分钟前"
+elif age < 86400:
+    label = f"{age // 3600}小时前"
+else:
+    label = f"{age // 86400}天前"
+stale = " [STALE]" if age >= 1800 else ""
+print(f"{disp} · {label}{stale}")
+PY
+  else
+    printf '%s' "${updated:-时间未知}"
+  fi
+}
+
 # Enumerate the registered repos, then let Git locate their linked worktrees.
 workspace_inventory() {
   local idx="$KB/facts/projects/INDEX.md" rel dir field path known
@@ -1071,6 +1104,7 @@ cmd_mark() {
       -h|--help)
         cat <<'EOF'
 用法：skein-cli mark --goal "<目标>" --next "<下一步>" [--id <任务ID>] [--constraint "<约束>"]
+  --id  可选；单任务现场自动生成或复用。多任务现场或需新建独立任务时，传入尚未存在的新 ID 即可创建。
 EOF
         exit 0 ;;
       *) die "未知参数：$1" ;;
@@ -1082,7 +1116,7 @@ EOF
   mkdir -p "$CKPT"
   select_anchors "$id"
   if [ "${#MATCHES[@]}" -gt 1 ]; then
-    gap "当前现场有多个任务，请用 --id 选择已有任务或创建新任务"
+    gap "当前现场有多个任务，请用 --id <已有ID> 复用，或用 --id <新ID> 创建新任务"
   fi
   if [ "${#MATCHES[@]}" -eq 1 ]; then
     local existing="${MATCHES[0]}" previous_goal
@@ -1191,6 +1225,12 @@ EOF
 }
 
 cmd_close() {
+  case "${1:-}" in
+    -h|--help)
+      say '用法：skein-cli close <task_id>'
+      say '关闭并归档指定任务（若 done/ 下已有同名归档则保留原文件并停止）。'
+      return 0 ;;
+  esac
   load_route
   local id="${1:-}"
   [ -n "$id" ] || die "用法：skein-cli close <task_id>"
@@ -1292,28 +1332,71 @@ external_capture() (
     trap "$(printf 'rm -rf -- %q' "$tmp")" EXIT
     recover_before_resume "$tmp/recover.json"
     say "--- EXTERNAL_CAPTURE: ai-memory (recent) ---"
+    local aim_miss=0
     if ai-memory recent --json > "$tmp/recent.json" 2>"$tmp/recent.err"; then
       recent_summary "$tmp/recent.json" || rc=$?
       case "$rc" in
         0) return 0 ;;
-        3) say "(ai-memory 正常响应，当前项目暂无近期捕获页)" ;;
+        3) aim_miss=1; say "(ai-memory 正常响应，当前项目暂无近期捕获页)" ;;
         *) say "[WARN_EXTERNAL_CAPTURE] ai-memory recent 返回无效 JSON" ;;
       esac
     else
       rc=$?
       if grep -qiE '404 Not Found|not found in workspace' "$tmp/recent.err"; then
+        aim_miss=1
         say "(ai-memory 服务在线，当前项目尚未产生首次捕获记录)"
       else
         say "[WARN_EXTERNAL_CAPTURE] ai-memory recent 执行失败（exit $rc）"
         sed -n '1,5p' "$tmp/recent.err"
       fi
     fi
+    # P1: 若在子项目目录下未查到捕获页，自动探测工作区根（会话常在容器根启动）
+    if [ "$aim_miss" -eq 1 ] && [ -n "${SCOPE:-}" ] && [ ! "$PWD" -ef "$SCOPE" ]; then
+      local root_rc=0
+      if (cd "$SCOPE" && ai-memory recent --json > "$tmp/root_recent.json" 2>/dev/null); then
+        recent_summary "$tmp/root_recent.json" > "$tmp/root_summary.txt" || root_rc=$?
+        if [ "$root_rc" -eq 0 ] && [ -s "$tmp/root_summary.txt" ]; then
+          say "[HINT_WORKSPACE_CAPTURE] 当前子项目无独立捕获，但在工作区根（$(basename "$SCOPE")）发现近期捕获页："
+          cat "$tmp/root_summary.txt"
+          return 0
+        fi
+      fi
+    fi
   fi
   if command -v cass >/dev/null 2>&1; then
     say "--- EXTERNAL_CAPTURE_FALLBACK: cass (sessions) ---"
-    local cass_out
+    local cass_out py=""
     if cass_out="$(cass sessions --workspace "$(wp "$PWD")" --json --limit 3 2>&1)"; then
-      printf '%s\n' "$cass_out" | sed -n '1,25p'
+      py="$(command -v python3 || command -v python || true)"
+      if [ -n "$py" ]; then
+        printf '%s' "$cass_out" | PYTHONIOENCODING=utf-8 "$py" -c '
+import json, sys
+from datetime import datetime
+raw = sys.stdin.read().strip()
+try:
+    data = json.loads(raw)
+    sessions = data.get("sessions", data) if isinstance(data, dict) else data
+    if not isinstance(sessions, list) or not sessions:
+        print("(cass 索引暂无该目录会话；若缺失今日会话，可运行 cass index 刷新)")
+        sys.exit(0)
+    newest = ""
+    for s in sessions[:3]:
+        sid = str(s.get("id", s.get("session_id", "?")))[:36]
+        ag = str(s.get("agent", "?"))
+        ts = str(s.get("updated_at", s.get("started_at", s.get("mtime", ""))))[:19]
+        if ts and ts > newest: newest = ts
+        msgs = s.get("message_count", s.get("messages", ""))
+        display_ts = ts or "时间未知"
+        print(f"- [{ag}] {sid} | {display_ts} | msgs={msgs}")
+    today = datetime.now().strftime("%Y-%m-%d")
+    if newest and newest[:10] < today:
+        print(f"[INFO] cass 最新索引会话为 {newest[:10]}（早于今日 {today}，如需包含今日会话请先运行 cass index）")
+except Exception:
+    print(raw[:1200])
+' 2>/dev/null || printf '%s\n' "$cass_out" | sed -n '1,25p'
+      else
+        printf '%s\n' "$cass_out" | sed -n '1,25p'
+      fi
     else
       rc=$?
       say "[WARN_CASS] cass sessions 执行失败（exit $rc）：$(printf '%s\n' "$cass_out" | sed -n '1p')"
@@ -1576,14 +1659,21 @@ cmd_resume() {
   fi
   if [ "$root_inventory" -eq 1 ]; then MATCHES=("${WS_TASKS[@]}")
   else select_anchors "$id"; fi
-  local i owner_label
+  local total_active=0 _af other_count=0
+  for _af in "$CKPT"/*.md; do [ -f "$_af" ] && total_active=$((total_active + 1)); done
+  other_count=$((total_active - ${#MATCHES[@]}))
+  local i owner_label age_tag
   if [ -n "$id" ] && [ "${#MATCHES[@]}" -eq 0 ]; then gap "指定的任务不存在：$id"; fi
   if [ "${#MATCHES[@]}" -gt 1 ]; then
     say "--- TASK_ANCHOR: MULTIPLE (${#MATCHES[@]} 个候选，请先选择，再运行 resume --id <ID>) ---"
+    if [ -z "$id" ] && [ "$other_count" -gt 0 ]; then
+      say "scope_filter: 已按当前作用域（${REPO_REL:-.}）过滤；工作区另有 $other_count 条其它作用域任务未显示（从工作区根运行 skein-cli resume 可查看全部）"
+    fi
     for i in "${!MATCHES[@]}"; do
       owner_label=""
       if [ "$root_inventory" -eq 1 ]; then owner_label="$(wp "${WS_OWNERS[i]}") | "; fi
-      say "- $(basename "${MATCHES[i]}" .md) | ${owner_label}$(anchor_view goal "${MATCHES[i]}")"
+      age_tag="$(anchor_age_tag "${MATCHES[i]}")"
+      say "- $(basename "${MATCHES[i]}" .md) | ${owner_label}${age_tag} | $(anchor_view goal "${MATCHES[i]}")"
     done
     return 0
   fi
@@ -1656,6 +1746,9 @@ cmd_resume() {
     say "--- TASK_ANCHOR: SINGLE ($(basename "${MATCHES[0]}" .md)) ---"
     anchor_freshness "${MATCHES[0]}"
     if [ "$full" -eq 1 ]; then cat "${MATCHES[0]}"; else anchor_view compact "${MATCHES[0]}"; fi
+  fi
+  if [ -z "$id" ] && [ "$other_count" -gt 0 ]; then
+    say "scope_filter: 已按当前作用域（${REPO_REL:-.}）过滤；工作区另有 $other_count 条其它作用域任务未显示"
   fi
 
   # 可选项目只读探针（在 AGENTS.local.md 配置 probe_cmd，接手时自动带出 Chrome/broker/最新报告等专属现场）
@@ -1769,7 +1862,7 @@ cmd_check() {
     say "  [FAIL] 知识库存在远程仓库"; fail=1
   fi
 
-  # 校验当前子项目最小档案（避免 check 全绿但 resume 缺 PROJECT_BRIEF）
+  # P4 & P7: 校验当前项目档案；若处于非 Git 工作区根且已有子项目档案，与 resume 的 WORKSPACE_ROOT 行为保持一致
   local brief="$KB/facts/projects/${REPO_NAME}.md"
   if [ -f "$brief" ]; then
     local bst
@@ -1779,23 +1872,42 @@ cmd_check() {
     else
       say "  [WARN] 当前子项目最小档案状态为 ${bst:-未知}（非 READY）：$(wp "$brief")"; warn=1
     fi
+  elif [ -z "$REPO" ] && [ -d "$KB/facts/projects" ]; then
+    local sub_cnt=0 bf
+    for bf in "$KB/facts/projects"/*.md; do
+      [ -f "$bf" ] && [ "$(basename "$bf")" != "INDEX.md" ] && sub_cnt=$((sub_cnt + 1))
+    done
+    if [ "$sub_cnt" -gt 0 ]; then
+      say "  [OK]   工作区根非 Git 仓；已有 $sub_cnt 份子项目最小档案（resume 将按需列出，无需额外建根档案）"
+    else
+      say "  [WARN] 工作区及子仓均缺少最小档案，resume 将报 PROJECT_BRIEF: MISSING"; warn=1
+    fi
   else
     say "  [WARN] 当前子项目缺少最小档案（$(wp "$brief")），resume 将报 PROJECT_BRIEF: MISSING"; warn=1
   fi
 
-  # 校验外部捕获工具（ai-memory）实际可执行性
+  # P3: 用 recent --json 区分“服务在线且有命中”与“服务在线但当前项目为空/404”
   if command -v ai-memory >/dev/null 2>&1; then
-    local aim_out="" aim_rc=0
-    aim_out="$(cd "${REPO:-$PWD}" && ai-memory recent 2>&1)" || aim_rc=$?
-    if [ "$aim_rc" -eq 0 ]; then
-      say "  [OK]   外部捕获 ai-memory recent 正常响应"
-    elif printf '%s' "$aim_out" | grep -qiE '404 Not Found|not found in workspace'; then
-      say "  [INFO] 外部捕获 ai-memory 服务在线，当前项目尚未产生首次捕获记录（新项目正常）"
+    local ctmp aim_rc=0 sum_rc=0
+    ctmp="$(mktemp -d)"
+    if (cd "${REPO:-$PWD}" && ai-memory recent --json > "$ctmp/r.json" 2>"$ctmp/r.err"); then
+      recent_summary "$ctmp/r.json" >/dev/null || sum_rc=$?
+      case "$sum_rc" in
+        0) say "  [OK]   外部捕获 ai-memory recent 正常响应（当前项目已有近期捕获页）" ;;
+        3) say "  [INFO] 外部捕获 ai-memory 服务在线，但当前项目暂无近期捕获页（若会话在工作区根运行，resume 会自动提示根捕获）" ;;
+        *) say "  [FAIL] 外部捕获 ai-memory recent 返回无效 JSON"; fail=1 ;;
+      esac
     else
-      local err_line
-      err_line="$(printf '%s\n' "$aim_out" | grep -iE 'error|fail|refused|denied' | head -n 1 || printf '%s\n' "$aim_out" | tail -n 1)"
-      say "  [FAIL] 外部捕获 ai-memory recent 异常（exit $aim_rc）：$err_line"; fail=1
+      aim_rc=$?
+      if grep -qiE '404 Not Found|not found in workspace' "$ctmp/r.err"; then
+        say "  [INFO] 外部捕获 ai-memory 服务在线，当前项目尚未产生首次捕获记录（新项目正常）"
+      else
+        local err_line
+        err_line="$(grep -iE 'error|fail|refused|denied' "$ctmp/r.err" | head -n 1 || tail -n 1 "$ctmp/r.err")"
+        say "  [FAIL] 外部捕获 ai-memory recent 异常（exit $aim_rc）：$err_line"; fail=1
+      fi
     fi
+    rm -rf "$ctmp"
   else
     say "  [INFO] 未检测到 ai-memory（仅使用任务锚点 + Git 现场）"
   fi
@@ -1824,7 +1936,7 @@ case "$SUB" in
   -v|--version) say "skein-cli $VERSION" ;;
   -h|--help|help)
     cat <<'EOF'
-skein-cli v2.1.0 — Skein 机械操作单命令封装层
+skein-cli v2.1.1 — Skein 机械操作单命令封装层
 
 子命令：
   init       初始化工作区和项目索引；--plan 只预览项目及文件归属候选

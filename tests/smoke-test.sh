@@ -289,7 +289,7 @@ grep -q 'resume --full' <<< "$compact" || fail "摘要未提示截断"
 (cd "$WS/sub-alpha" && "$CLI" mark --id "t-002" --goal "重构日志格式" --next "核对现有字段") >/dev/null
 res2="$(cd "$WS/sub-alpha" && "$CLI" resume)"
 echo "$res2" | grep -q "TASK_ANCHOR: MULTIPLE (2" || fail "多任务歧义未触发提示"
-grep -q 't-001 | 只检查登录校验' <<< "$res2" || fail "候选列表使用了旧目标"
+grep -qE 't-001 \| .*只检查登录校验' <<< "$res2" || fail "候选列表使用了旧目标"
 if grep -qE 'PROJECT_BRIEF \(|EXTERNAL_CAPTURE' <<< "$res2"; then fail "多任务未选择时加载了正文"; fi
 ok "多任务歧义拦截通过"
 
@@ -540,6 +540,43 @@ git -C "$V21_WS/p3" init -q && git -C "$V21_WS/p3" -c user.name=t -c user.email=
 "$CLI" init --workspace "$V21_WS" --data "$V21_DATA" >/dev/null
 grep -qF '| `p3` | `p3` | p3.md | TODO | - |' "$V21_IDX" || fail "刷新旧索引时状态列错位"
 ok "单项目跳过锁、--takeover 直接接管、EXCLUDED 幽灵占用清理与 v1 六列索引兼容通过"
+
+# 27. v2.1.1 回归：P1-P7（子仓ai-memory回退根捕获、scope_filter提示、check对齐非Git根、MULTIPLE含时间与[STALE]、close --help）
+help_close="$("$CLI" close --help)"
+grep -qF '用法：skein-cli close <task_id>' <<< "$help_close" || fail "close --help 被当成任务 ID"
+
+# 容器根非 Git 仓但已有 sub-alpha.md，check --strict 应放行且不误报 PROJECT_BRIEF: MISSING
+chk_root="$(cd "$WS" && "$CLI" check --strict)"
+if grep -qF 'PROJECT_BRIEF: MISSING' <<< "$chk_root"; then fail "容器根已有子仓档案却误报 MISSING"; fi
+grep -qF '已有' <<< "$chk_root" || fail "容器根 check 未识别子项目档案"
+
+# P1: 子仓 ai-memory 为空但容器根有捕获页 -> 自动提示并展示根捕获页
+cat > "$TMP/mockbin/ai-memory" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "recent" ] && [ "${2:-}" = "--json" ]; then
+  case "$PWD" in
+    *sub-alpha) printf '[]\n' ;;
+    *) printf '[{"path":"sessions/root-001.md","title":"根会话","snippet":"根捕获证据","updated_at":"2026-12-06"}]\n' ;;
+  esac
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$TMP/mockbin/ai-memory"
+res_p1="$(cd "$WS/sub-alpha" && "$CLI" resume)"
+grep -qF '[HINT_WORKSPACE_CAPTURE]' <<< "$res_p1" || fail "子仓无捕获时未探测工作区根捕获页"
+grep -qF '根捕获证据' <<< "$res_p1" || fail "未输出工作区根捕获摘要"
+
+# P2 & P5: 子仓有 2 个任务、根有 1 个任务 -> 子仓 resume --project 提示另有 1 条其它作用域任务，且 MULTIPLE 含时间与 [STALE]
+(cd "$WS" && "$CLI" mark --id "root-only-1" --goal "根任务" --next "R1") >/dev/null
+(cd "$WS/sub-alpha" && "$CLI" mark --id "sub-a2" --goal "子任务2" --next "S2") >/dev/null
+sed 's/^updated_at:.*/updated_at: 2000-01-01T10:00:00+0900/' "$DATA/测试工作区/checkpoints/t-001.md" > "$TMP/t1.stale" && mv -f "$TMP/t1.stale" "$DATA/测试工作区/checkpoints/t-001.md"
+sed -i.bak "s/| \`sub-alpha\` | \`sub-alpha\` | sub-alpha.md | TODO |/| \`sub-alpha\` | \`sub-alpha\` | sub-alpha.md | READY |/" "$DATA/测试工作区/kb/facts/projects/INDEX.md" && rm -f "$DATA/测试工作区/kb/facts/projects/INDEX.md.bak"
+res_sub_multi="$(cd "$WS" && "$CLI" resume --project sub-alpha)"
+grep -qF 'scope_filter:' <<< "$res_sub_multi" || fail "子仓过滤未提示其它作用域任务数"
+grep -qF '[STALE]' <<< "$res_sub_multi" || fail "MULTIPLE 候选清单未标出 [STALE]"
+(cd "$WS" && "$CLI" close "root-only-1" && "$CLI" close "sub-a2") >/dev/null
+ok "P1-P7 回归（close --help / 容器根 check / 根捕获回退 / scope_filter / MULTIPLE 时效标记）通过"
 
 # 13. 技能 references 引用完整性校验（防止悬空引用）
 for sk in "$ROOT"/skills/*/SKILL.md; do

@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.1.1 (2026-12-06 · 修复多仓容器工作区接手与体检 7 项问题)
+
+- **修复 P1（子仓 `ai-memory` 为空时提示工作区根捕获）**：在子项目执行 `resume` 若 `ai-memory recent` 为空/404，自动探测工作区根（容器目录）的捕获页并输出 `[HINT_WORKSPACE_CAPTURE]` 摘要。
+- **修复 P2（透明化作用域过滤）**：`resume` 按当前项目/作用域过滤任务时，若工作区另有其它作用域活跃任务，明确输出 `scope_filter` 计数与查看提示。
+- **修复 P3（`check` 与 `resume` 印证 + `cass` 索引时效提示）**：`check` 改用 `recent --json` 区分“有命中页 (`[OK]`)”与“在线但当前项目为空 (`[INFO]`)”；`cass` 回退输出精简摘要并提示最新索引日期是否早于今日。
+- **修复 P4 & P7（非 Git 容器根 `check` 误报 `MISSING`）**：容器根已有子项目档案时，`check` 与 `resume` 统一识别为 `WORKSPACE_ROOT` 并放行，不再误报缺根档案。
+- **修复 P5（`MULTIPLE` 候选清单含时间戳与 `[STALE]` 标记）**：多任务候选行直接展示 `updated_at` 距今时长与 `[STALE]` 标记。
+- **修复 P6（`close --help` 与 `mark` 多任务提示）**：`close --help` 正常输出帮助而非当成任务 ID；`mark --help` 与报错明确说明传新 `--id` 即可新建任务。
+
 ## v2.1.0 (2026-12-03 · 多项目接手登记、工作区整理清单与接管体验优化)
 
 - **多项目工作区接手管理（`projects`）**：新增 `skein-cli projects list/claim/release` 与 `resume --project <路径>`；单项目工作区返回 `SINGLE` 直接跳过认领锁；多项目显示认领时长并支持 `claim --takeover` 在核实无后台写入后直接接管，消除永久锁阻断换手的问题。
