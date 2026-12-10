@@ -31,5 +31,12 @@ description: 单 Agent 长任务日常留痕：写前最小记录与关键语义
 ## 收尾与归档
 
 - 阶段停下或用户说“先到这 / 明天继续”：更新一条 `--type next`，回复末尾附任务 ID 即可。
-- 任务彻底验收关闭：`skein-cli close <task_id>`。
+- 任务彻底验收关闭：`skein-cli close <task_id>`。归档后会列出该任务的临时对象；Skein **不自动删除**。
+- 创建临时分支、工作树、测试输入/输出或短期产物时，先登记用途、任务号和结束条件，再用 `temp-list` 只读核对：
+  ```bash
+  skein-cli temp-add --workspace "<工作区根>" --project "<项目>" --task "<任务>" \
+    --kind tests --purpose "online regression" --until "结果已归档"
+  skein-cli temp-list --workspace "<工作区根>" --task "<任务>"
+  ```
+  临时测试目录用 `temp-tests/<用途>-<任务>/`，其他产物用 `temp-artifacts/<用途>-<任务>/`；长期自动化测试随代码入仓，结论放 `verification/`。目录内嵌脏 Git 仓、被任务引用或未确认的 `temp-artifacts` 会保持 KEEP，不得当作可删材料。已用完的对象由用户确认、Git 或创建工具移除后，再 `temp-drop` 销账；实体仍存在时它会拒绝。
 - 一次可完成、易于重做且没有待交接决定的小改动，可直接处理，零次 Skein 专用调用。

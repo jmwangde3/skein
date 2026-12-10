@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.2.0 (2026-12-10 · 工作区/项目/用途分层与跨工具接手)
+
+- **新空工作区建首项目**：`init` 只建一层项目目录，第二个项目用 `project-new` 并排；`repos/`、`diagnostic-logs/`、`runtime/`、`verification/`、`temp-tests/` 等用途目录按需创建。单仓识别 `repos/.git` 与 `repos/<仓名>/`。
+- **项目与实际检出解耦**：`project-bind` 显式绑定外部代码仓，绑定只写工作区私有库；普通 `resume/mark` 不自动写绑定，未绑定项目只接受项目目录或 `repos/` 内的检出（含其 Git 工作树），并拒绝另一个项目的检出。
+- **统一根入口**：`resume/mark/note/close/check` 支持 `--workspace/--project/--checkout`；Git 校验选错仓、断链与检出目录冲突；不向外部工具工作树复制 `AGENTS.local.md`。项目档案名读取根索引「档案」列，兼容 `liam-fork.md` 这类旧档案。
+- **项目私有库转接**：根 `AGENTS.local.md` 支持精确键 `project_data.<项目相对路径>: <原 data_dir>`，任务改用该库的 checkpoints/kb（校验 `.skein-scope`），项目索引与认领仍在根库；无键时沿用旧数据。
+- **临时对象生命周期**：`temp-add/list/drop` 登记分支、工作树、测试与产物；`temp-list` 只读给出保留/可清理原因，目录内嵌脏 Git 仓、被任务引用或未确认的 `temp-artifacts` 一律 KEEP；`close` 列任务临时对象，实体未移除时拒绝销账，全程不自动删除。临时登记去重包含项目。
+- **其他修复**：单项目已有认领在 `projects list` 中仍显示 `OWNED/CLAIMED`；`project-new`、`project-bind`、`--project` 与 `--workspace` 补入帮助和冒烟测试。`--project` 指向无检出项目时根入口不再因 `WS_TREES` 未初始化中断；旧索引表头「库 / 档案」及「本库 `xxx.md`」这类带前缀的档案单元格能正确解析出文件名。
+
 ## v2.1.1 (2026-12-06 · 修复多仓容器工作区接手与体检 7 项问题)
 
 - **修复 P1（子仓 `ai-memory` 为空时提示工作区根捕获）**：在子项目执行 `resume` 若 `ai-memory recent` 为空/404，自动探测工作区根（容器目录）的捕获页并输出 `[HINT_WORKSPACE_CAPTURE]` 摘要。

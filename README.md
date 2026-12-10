@@ -136,6 +136,63 @@ skein-cli organize --apply layout.json
 
 整理清单在写入前整体校验。迁移已登记的仓库根、独立路由或关联工作树时，需要先处理其路由与锚点。清单中的具体移动依赖 Python 3，同一批次使用同一个工作区内的文件系统。
 
+### 工作区、项目与用途目录
+
+新工作区按“工作区／项目／用途”分层。即使只有一个项目，也先建项目目录；第二个项目与它并排，不再套一层。用途目录统一使用小写英文名和连字符，**首次使用时按需创建**，不预建：
+
+| 用途目录 | 放什么 |
+|---|---|
+| `repos/` | 源码、自动化测试和 Git 历史；单仓可直接是 `repos/.git`，多仓用 `repos/<仓名>/` |
+| `diagnostic-logs/` | 项目独有的历史日志 |
+| `runtime/` | 用于运行的程序或运行目录 |
+| `verification/` | 需长期保留的验证结论 |
+| `temp-tests/` / `temp-artifacts/` | 任务临时测试与产物，任务结束时可回收 |
+| `docs/` / `deliverables/` | 无源码项目的文档与交付物 |
+
+```bash
+# 新空工作区：默认用工作区目录名建首项目
+skein-cli init --workspace "<工作区根>"
+
+# 第二项目与首项目并排；--repo 只登记已有代码仓，不复制或移动它
+skein-cli project-new "SecondApp" --workspace "<工作区根>"
+
+# 显式绑定项目与已有代码检出（普通 resume/mark 不会自动写绑定）
+skein-cli project-bind "SecondApp" --workspace "<工作区根>" --checkout "<已有检出>"
+```
+
+项目目录与代码仓可以分离：项目目录放日志、运行文件、验证结论，代码仓在 `repos/` 内或由 `project-bind` 指向外部。绑定记录写在工作区私有库，工程仓不需要提交 Skein 标识。
+
+### 跨工具从同一个根接手
+
+人或工具启动任务时显式给出 Skein 工作区根，从根选择项目、恢复或认领任务，再绑定本次实际写代码的检出。外部工具的工作树不需要复制 `AGENTS.local.md`：
+
+```bash
+skein-cli resume --workspace "<工作区根>" --project "<项目>" --checkout "<实际检出>"
+skein-cli mark   --workspace "<工作区根>" --project "<项目>" --id "<任务>" --goal "<目标>" --next "<下一步>"
+skein-cli note   --workspace "<工作区根>" --project "<项目>" --id "<任务>" --type decision "<结论>"
+skein-cli close  "<任务>" --workspace "<工作区根>" --project "<项目>"
+skein-cli check  --workspace "<工作区根>" --project "<项目>" --strict
+```
+
+Git 只核对所选检出与项目代码仓的关联。选错仓、工作树断链、两个写会话指向同一检出目录，或未绑定项目传入项目目录/repos 之外的仓时，Skein 报出具体原因并停下，不会静默改用主仓。独立子库可由根入口转入其原库恢复。
+
+如果某个项目保留独立私有库，可在根 `AGENTS.local.md` 写精确键；从根执行 `resume/mark/note/close/check --project` 时，任务检查点与知识库使用该库，项目索引与认领仍留在根库。键不存在时沿用根库：
+
+```text
+project_data.<项目相对路径>: <该项目原 data_dir>
+```
+
+### 临时对象与收尾
+
+创建临时分支、工作树或测试材料时，用一条命令登记用途、任务号和结束条件：
+
+```bash
+skein-cli temp-add --workspace "<工作区根>" --project "<项目>" --task "<任务>" \
+  --kind tests --purpose "online regression" --until "结果已归档"
+```
+
+`temp-list` 只读列出临时对象，并给出“保留/可清理”的具体原因（未提交、未合并、仍被引用、会话占用等）；目录内嵌脏 Git 仓、被任务引用或未确认的 `temp-artifacts` 一律保持 KEEP。`close` 会在归档后列出该任务的临时对象。Skein **不自动删除**任何实体。用户确认并由 Git 或创建工具移除后，再用 `temp-drop` 销账；实体仍存在时 `temp-drop` 拒绝执行。
+
 ### 档三：按需选装（用不到就别装）
 
 * [**kanban-md**](https://github.com/antopolskiy/kanban-md)：只有需要**两个 AI 并行认领任务**时才装，单文件纯 Markdown 看板，输出极省 token。

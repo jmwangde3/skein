@@ -578,6 +578,211 @@ grep -qF '[STALE]' <<< "$res_sub_multi" || fail "MULTIPLE 候选清单未标出 
 (cd "$WS" && "$CLI" close "root-only-1" && "$CLI" close "sub-a2") >/dev/null
 ok "P1-P7 回归（close --help / 容器根 check / 根捕获回退 / scope_filter / MULTIPLE 时效标记）通过"
 
+# 28. v2.2.0 布局、显式工作区入口、Git 绑定与临时对象预览
+LAYOUT_WS="$TMP/布局工作区"
+mkdir -p "$LAYOUT_WS"
+"$CLI" init --workspace "$LAYOUT_WS" --data "$DATA" >/dev/null
+LAYOUT_PROJECT="$LAYOUT_WS/布局工作区"
+[ -d "$LAYOUT_PROJECT" ] || fail "首项目目录未建立"
+for purpose in repos docs deliverables diagnostic-logs runtime verification temp-tests temp-artifacts; do
+  [ ! -d "$LAYOUT_PROJECT/$purpose" ] || fail "建库预建了用途目录：$purpose"
+done
+LAYOUT_INDEX="$DATA/布局工作区/kb/facts/projects/INDEX.md"
+grep -qF '| `布局工作区` | `布局工作区` | 布局工作区.md | PARTIAL |' "$LAYOUT_INDEX" || fail "首项目未登记为 PARTIAL"
+"$CLI" project-new SecondApp --workspace "$LAYOUT_WS" >/dev/null
+[ -d "$LAYOUT_WS/SecondApp" ] && [ ! -d "$LAYOUT_PROJECT/SecondApp" ] || fail "第二项目未并排建立"
+[ ! -d "$LAYOUT_WS/SecondApp/repos" ] || fail "project-new 预建了 repos/"
+[ -d "$LAYOUT_WS/shared" ] || fail "多项目工作区未保留 shared"
+grep -qF '| `SecondApp` | `SecondApp` | SecondApp.md | PARTIAL |' "$LAYOUT_INDEX" || fail "第二项目未登记"
+"$CLI" init --workspace "$LAYOUT_WS" --data "$DATA" >/dev/null
+[ ! -d "$LAYOUT_PROJECT/布局工作区" ] || fail "重复建库套了第二层项目目录"
+ok "新空工作区首项目、并排第二项目与按需用途目录通过"
+
+# 单仓 repos/.git 与 repos/<仓名> 都要被识别，读取不写绑定。
+mkdir -p "$LAYOUT_PROJECT/repos"
+git -C "$LAYOUT_PROJECT/repos" init -q
+git -C "$LAYOUT_PROJECT/repos" -c user.name=t -c user.email=t@local commit --allow-empty -q -m "direct-repos"
+direct_ctx="$("$CLI" resume --workspace "$LAYOUT_WS" --project 布局工作区)"
+grep -qF "checkout: " <<< "$direct_ctx" && grep -qF "布局工作区/repos" <<< "$direct_ctx" || fail "未识别 repos/.git 单仓"
+mkdir -p "$LAYOUT_WS/SecondApp/repos/app"
+git -C "$LAYOUT_WS/SecondApp/repos/app" init -q
+git -C "$LAYOUT_WS/SecondApp/repos/app" -c user.name=t -c user.email=t@local commit --allow-empty -q -m "named-repos"
+named_ctx="$("$CLI" resume --workspace "$LAYOUT_WS" --project SecondApp)"
+grep -qF "checkout: " <<< "$named_ctx" && grep -qF "SecondApp/repos/app" <<< "$named_ctx" || fail "未识别 repos/<仓名>"
+if [ -d "$DATA/布局工作区/kb/facts/projects/bindings" ] &&
+   grep -RqF 'project_path: 布局工作区' "$DATA/布局工作区/kb/facts/projects/bindings"; then
+  fail "只读 resume 给未绑定项目写了持久绑定"
+fi
+sed -i.bak 's/| 布局工作区.md |/| liam-fork.md |/' "$LAYOUT_INDEX" && rm -f "$LAYOUT_INDEX.bak"
+printf '# 主项目旧档案\n- 状态：READY\n' > "$DATA/布局工作区/kb/facts/projects/liam-fork.md"
+brief_ctx="$("$CLI" resume --workspace "$LAYOUT_WS" --project 布局工作区)"
+grep -qF 'PROJECT_BRIEF (' <<< "$brief_ctx" && grep -qF 'liam-fork.md' <<< "$brief_ctx" || fail "未按索引档案列读取 liam-fork.md"
+ok "repos/.git 与 repos/<仓名> 识别通过，读取未写持久绑定，档案列 liam-fork.md 可读"
+
+# v1 老库的实际写法：表头是「库 / 档案」，单元格前还带「本库 / 宿主工作区档案」字样。
+sed -i.bak 's/| 仓 | 相对路径 | 档案 | 状态 |/| 项目 | 相对路径 | 库 \/ 档案 | 状态 |/' "$LAYOUT_INDEX" && rm -f "$LAYOUT_INDEX.bak"
+sed -i.bak 's/| liam-fork.md |/| 本库 `liam-fork.md` |/' "$LAYOUT_INDEX" && rm -f "$LAYOUT_INDEX.bak"
+legacy_ctx="$("$CLI" resume --workspace "$LAYOUT_WS" --project 布局工作区)"
+grep -qF 'liam-fork.md' <<< "$legacy_ctx" || fail "旧表头「库 / 档案」加前缀单元格未解析出档案名"
+ok "旧表头「库 / 档案」与带前缀的档案单元格仍解析出文件名"
+
+EXT_REPO="$TMP/ext-repo"
+OTHER_REPO="$TMP/other-repo"
+BROKEN_WT="$TMP/broken-wt"
+mkdir -p "$EXT_REPO" "$OTHER_REPO"
+git -C "$EXT_REPO" init -q
+git -C "$EXT_REPO" -c user.name=t -c user.email=t@local commit --allow-empty -q -m "ext"
+git -C "$OTHER_REPO" init -q
+git -C "$OTHER_REPO" -c user.name=t -c user.email=t@local commit --allow-empty -q -m "other"
+"$CLI" project-bind SecondApp --workspace "$LAYOUT_WS" --checkout "$EXT_REPO" >/dev/null
+[ ! -e "$EXT_REPO/AGENTS.local.md" ] || fail "绑定向代码仓复制了私有路由"
+layout_ctx="$(cd "$TMP" && "$CLI" resume --workspace "$LAYOUT_WS" --project SecondApp)"
+grep -qF 'project: SecondApp' <<< "$layout_ctx" || fail "显式工作区未带出项目"
+grep -qF "ext-repo" <<< "$layout_ctx" || fail "未绑定实际检出"
+(cd "$TMP" && "$CLI" mark --workspace "$LAYOUT_WS" --project SecondApp --id "ex-1" --goal "外部仓任务" --next "核对") >/dev/null
+picked_ctx="$(cd "$TMP" && "$CLI" resume --workspace "$LAYOUT_WS" --project SecondApp --id ex-1)"
+grep -qF 'TASK_ANCHOR: SINGLE (ex-1)' <<< "$picked_ctx" || fail "显式入口未恢复项目任务"
+[ ! -e "$EXT_REPO/AGENTS.local.md" ] || fail "接手向外部检出复制了私有路由"
+if (cd "$TMP" && "$CLI" resume --workspace "$LAYOUT_WS" --project SecondApp --checkout "$OTHER_REPO" >/dev/null 2>&1); then
+  fail "选错仓未被 Git 关联校验拦截"
+fi
+mkdir -p "$BROKEN_WT"
+printf 'gitdir: %s\n' "$TMP/not-a-git-dir" > "$BROKEN_WT/.git"
+if (cd "$TMP" && "$CLI" resume --workspace "$LAYOUT_WS" --project SecondApp --checkout "$BROKEN_WT" >/dev/null 2>&1); then
+  fail "工作树断链未被拦截"
+fi
+"$CLI" project-new ThirdApp --workspace "$LAYOUT_WS" >/dev/null
+if "$CLI" project-bind ThirdApp --workspace "$LAYOUT_WS" --checkout "$EXT_REPO" >/dev/null 2>&1; then
+  fail "两个项目被允许绑定同一检出目录"
+fi
+claim_out="$("$CLI" projects claim SecondApp --workspace "$LAYOUT_WS" --session layout-s1 --checkout "$EXT_REPO")"
+receipt="$(awk -F'\t' '$1=="OWNED" { print $3 }' <<< "$claim_out")"
+[ -n "$receipt" ] || fail "认领未返回凭据"
+if "$CLI" projects claim ThirdApp --workspace "$LAYOUT_WS" --session layout-s2 --checkout "$EXT_REPO" >/dev/null 2>&1; then
+  fail "两个写会话被允许指向同一检出目录"
+fi
+"$CLI" projects release SecondApp --workspace "$LAYOUT_WS" --session layout-s1 --stopped "$receipt" >/dev/null
+ok "显式工作区按项目/任务绑定实际检出，Git 选错仓、断链与检出冲突均被拦截"
+
+"$CLI" temp-add --workspace "$LAYOUT_WS" --project SecondApp --task ex-1 --kind tests \
+  --purpose "online regression" --until "结果已归档" >/dev/null
+TEMP_DIR="$LAYOUT_WS/SecondApp/temp-tests/online-regression-ex-1"
+[ -d "$TEMP_DIR" ] || fail "测试临时目录未按用途和任务创建"
+printf 'result\n' > "$TEMP_DIR/result.log"
+(cd "$TMP" && "$CLI" note --workspace "$LAYOUT_WS" --project SecondApp --id ex-1 \
+  --type next "核对 SecondApp/temp-tests/online-regression-ex-1") >/dev/null
+temp_claim="$("$CLI" projects claim SecondApp --workspace "$LAYOUT_WS" --session layout-temp --checkout "$EXT_REPO")"
+temp_receipt="$(awk -F'\t' '$1=="OWNED" { print $3 }' <<< "$temp_claim")"
+[ -n "$temp_receipt" ] || fail "临时对象核验前认领未返回凭据"
+grep -qE $'TEMP\tKEEP\ttests\t.*online-regression-ex-1\tex-1\t.*项目仍有会话占用' \
+  <<< "$("$CLI" temp-list --workspace "$LAYOUT_WS" --project SecondApp --task ex-1)" ||
+  fail "项目仍被认领时临时材料未保持 KEEP"
+"$CLI" projects release SecondApp --workspace "$LAYOUT_WS" --session layout-temp --stopped "$temp_receipt" >/dev/null
+temp_list="$("$CLI" temp-list --workspace "$LAYOUT_WS" --project SecondApp --task ex-1)"
+grep -qE $'TEMP\tKEEP\ttests\t.*online-regression-ex-1\tex-1\t.*任务仍在进行' <<< "$temp_list" ||
+  fail "任务仍在进行时临时材料被列入可清理"
+if grep -qE $'TEMP\tCANDIDATE\ttests\t.*online-regression-ex-1' <<< "$temp_list"; then
+  fail "任务仍在进行时临时材料出现在待确认列表"
+fi
+if "$CLI" temp-drop --workspace "$LAYOUT_WS" --project SecondApp --task ex-1 --path "$TEMP_DIR" >/dev/null 2>&1; then
+  fail "实体仍在时被允许销账"
+fi
+mkdir -p "$LAYOUT_WS/SecondApp/temp-tests/leftover-xyz"
+grep -qF 'UNREGISTERED' <<< "$("$CLI" temp-list --workspace "$LAYOUT_WS" --project SecondApp)" || fail "未登记临时目录未提示"
+if "$CLI" temp-add --workspace "$LAYOUT_WS" --project SecondApp --task ex-1 --kind tests \
+  --purpose "联机回归" --until "x" >/dev/null 2>&1; then
+  fail "非英文用途目录未被拒绝"
+fi
+close_out="$(cd "$TMP" && "$CLI" close ex-1 --workspace "$LAYOUT_WS" --project SecondApp)"
+grep -qF 'TEMP_OBJECTS (task ex-1)' <<< "$close_out" || fail "任务收尾未列出临时对象"
+[ -d "$TEMP_DIR" ] || fail "close 自动删除了临时材料"
+closed_list="$("$CLI" temp-list --workspace "$LAYOUT_WS" --project SecondApp --task ex-1)"
+grep -qE $'TEMP\tCANDIDATE\ttests\t.*online-regression-ex-1\tex-1\t.*人工确认' <<< "$closed_list" ||
+  fail "任务结束并核对后临时材料未进入待确认清单"
+rm -rf "$TEMP_DIR" "$LAYOUT_WS/SecondApp/temp-tests/leftover-xyz"
+"$CLI" temp-drop --workspace "$LAYOUT_WS" --project SecondApp --task ex-1 --path "$TEMP_DIR" >/dev/null
+if grep -qF 'online-regression-ex-1' <<< "$("$CLI" temp-list --workspace "$LAYOUT_WS" --project SecondApp)"; then
+  fail "实体移除后销账未生效"
+fi
+ok "临时对象登记、只读清理预览、close 提示与人工销账通过（无自动删除）"
+
+# 目录内嵌脏 Git 仓/未确认材料必须 KEEP，不能列入可删。
+ART_DIR="$LAYOUT_WS/SecondApp/temp-artifacts/liam-snapshot-1"
+mkdir -p "$ART_DIR/liam-fork"
+git -C "$ART_DIR/liam-fork" init -q
+git -C "$ART_DIR/liam-fork" -c user.name=t -c user.email=t@local commit --allow-empty -q -m "nested"
+printf 'wip\n' > "$ART_DIR/liam-fork/wip.txt"
+"$CLI" temp-add --workspace "$LAYOUT_WS" --project SecondApp --task artifact-1 --kind artifacts \
+  --path "$ART_DIR" --purpose "snapshot" --until "确认后处理" >/dev/null
+art_list="$("$CLI" temp-list --workspace "$LAYOUT_WS" --project SecondApp --task artifact-1)"
+grep -qE $'TEMP\tKEEP\tartifacts\t.*liam-snapshot-1\tartifact-1\t.*内嵌 Git 仓' <<< "$art_list" ||
+  fail "内嵌脏 Git 仓未被 KEEP"
+REF_DIR="$LAYOUT_WS/SecondApp/temp-artifacts/referenced-1"
+mkdir -p "$REF_DIR"
+printf 'keep\n' > "$REF_DIR/payload.bin"
+(cd "$TMP" && "$CLI" mark --workspace "$LAYOUT_WS" --project SecondApp --id ref-1 \
+  --goal "保留 SecondApp/temp-artifacts/referenced-1" --next "复核") >/dev/null
+"$CLI" temp-add --workspace "$LAYOUT_WS" --project SecondApp --task ref-1 --kind artifacts \
+  --path "$REF_DIR" --purpose "referenced" --until "确认后处理" >/dev/null
+ref_list="$("$CLI" temp-list --workspace "$LAYOUT_WS" --project SecondApp --task ref-1)"
+grep -qE $'TEMP\tKEEP\tartifacts\t.*referenced-1\tref-1\t' <<< "$ref_list" || fail "被任务引用的未确认材料未 KEEP"
+(cd "$TMP" && "$CLI" close ref-1 --workspace "$LAYOUT_WS" --project SecondApp) >/dev/null
+grep -qE $'TEMP\tKEEP\tartifacts\t.*referenced-1\tref-1\t.*未确认材料' \
+  <<< "$("$CLI" temp-list --workspace "$LAYOUT_WS" --project SecondApp --task ref-1)" ||
+  fail "未确认 artifacts 被列为可删"
+ok "内嵌脏 Git 仓、被引用内容和未确认 artifacts 均保持 KEEP"
+
+# 单项目已有认领仍显示 OWNED/CLAIMED。
+SINGLE_WS="$TMP/single-ws"
+mkdir -p "$SINGLE_WS"
+"$CLI" init --workspace "$SINGLE_WS" --data "$DATA" >/dev/null
+single_claim="$("$CLI" projects claim single-ws --workspace "$SINGLE_WS" --session single-s)"
+single_receipt="$(awk -F'\t' '$1=="OWNED" { print $3 }' <<< "$single_claim")"
+[ -n "$single_receipt" ] || fail "单项目认领失败"
+single_list="$("$CLI" projects list --workspace "$SINGLE_WS" --session single-s)"
+grep -qE $'^OWNED\tsingle-ws\t' <<< "$single_list" || fail "单项目已有认领仍显示 AVAILABLE"
+"$CLI" projects release single-ws --workspace "$SINGLE_WS" --session single-s --stopped "$single_receipt" >/dev/null
+ok "单项目已有认领在 list 中显示 OWNED"
+
+# 根路由精确键 project_data.<项目>：任务使用项目私有 checkpoints/kb，认领与索引留在根库。
+SAVE_WS="$TMP/save-ws"
+mkdir -p "$SAVE_WS"
+"$CLI" init --workspace "$SAVE_WS" --data "$DATA" >/dev/null
+"$CLI" project-new SaveTool --workspace "$SAVE_WS" >/dev/null
+SAVE_PROJ="$SAVE_WS/SaveTool"
+SAVE_DATA="$TMP/save-data"
+mkdir -p "$SAVE_DATA/checkpoints/done" "$SAVE_DATA/kb/facts/projects" "$SAVE_DATA/board"
+SAVE_OWNER="$(cd "$SAVE_PROJ" && pwd -P)"
+printf '%s\n' "$SAVE_OWNER" > "$SAVE_DATA/.skein-scope"
+printf '# SaveTool\n- 状态：READY\n' > "$SAVE_DATA/kb/facts/projects/SaveTool.md"
+printf '\nproject_data.SaveTool: %s\n' "$(cd "$SAVE_DATA" && pwd -P)" >> "$SAVE_WS/AGENTS.local.md"
+(cd "$TMP" && "$CLI" mark --workspace "$SAVE_WS" --project SaveTool --id save-1 --goal "SaveTool 任务" --next "核对") >/dev/null
+[ -f "$SAVE_DATA/checkpoints/save-1.md" ] || fail "项目任务未写入项目私有 checkpoints"
+[ ! -f "$DATA/save-ws/checkpoints/save-1.md" ] || fail "项目任务误写根 checkpoints"
+(cd "$TMP" && "$CLI" note --workspace "$SAVE_WS" --project SaveTool --id save-1 --type next "使用项目私有库") >/dev/null
+grep -qF '使用项目私有库' "$SAVE_DATA/checkpoints/save-1.md" || fail "note 未写入项目私有库"
+save_ctx="$(cd "$TMP" && "$CLI" resume --workspace "$SAVE_WS" --project SaveTool --id save-1)"
+grep -qF 'TASK_ANCHOR: SINGLE (save-1)' <<< "$save_ctx" || fail "项目私有库任务无法恢复"
+grep -qF 'SaveTool' <<< "$save_ctx" || fail "项目私有档案未加载"
+(cd "$TMP" && "$CLI" close save-1 --workspace "$SAVE_WS" --project SaveTool) >/dev/null
+[ -f "$SAVE_DATA/checkpoints/done/save-1.md" ] || fail "close 未归档到项目私有库"
+check_save="$("$CLI" check --workspace "$SAVE_WS" --project SaveTool)"
+grep -qF '当前子项目最小档案就绪' <<< "$check_save" || fail "check 未使用项目私有档案"
+"$CLI" projects claim SaveTool --workspace "$SAVE_WS" --session save-s >/dev/null
+[ -f "$DATA/save-ws/project-handoff.sqlite3" ] || fail "项目认领未留在根库"
+[ ! -f "$SAVE_DATA/project-handoff.sqlite3" ] || fail "项目认领误写项目私有库"
+"$CLI" projects list --workspace "$SAVE_WS" --session save-s | grep -qE $'^OWNED\tSaveTool\t' || fail "根项目索引未显示项目认领"
+ok "project_data 精确键切换项目私有 checkpoints/kb，认领与索引仍在根库"
+
+# 临时对象去重包含项目，防同名任务跨项目误判。
+"$CLI" temp-add --workspace "$LAYOUT_WS" --project SecondApp --task shared-1 --kind worktree \
+  --path "$EXT_REPO" --purpose "shared worktree" --until "核对完成" >/dev/null
+"$CLI" temp-add --workspace "$LAYOUT_WS" --project ThirdApp --task shared-1 --kind worktree \
+  --path "$EXT_REPO" --purpose "shared worktree" --until "核对完成" >/dev/null
+[ "$(grep -c $'shared-1\tworktree\t' "$DATA/布局工作区/temp-objects.tsv")" -eq 2 ] ||
+  fail "同名任务跨项目的临时对象被错误去重"
+ok "临时对象去重包含项目字段"
+
 # 13. 技能 references 引用完整性校验（防止悬空引用）
 for sk in "$ROOT"/skills/*/SKILL.md; do
   dir="$(dirname "$sk")"

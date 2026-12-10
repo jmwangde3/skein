@@ -13,30 +13,38 @@ description: 跨 Agent 接手、返场（A→B→A）或冷启动上手时加载
 
 ## 接手三步（单命令优先）
 
-在工作区根接手，先读 `AGENTS.local.md`，再跑 `skein-cli projects list`。
+**在工作区根接手，在选定项目的实际检出里工作。** 先读根 `AGENTS.local.md`，再跑 `skein-cli projects list`。工具（Orca/T3/Multica）给了明确根时，用 `--workspace` 指定，不要从代码目录向上猜；外部工作树**不复制** `AGENTS.local.md`。
+
+```bash
+skein-cli projects list --workspace "<工作区根>"
+skein-cli resume --workspace "<工作区根>" --project "<项目>" [--checkout "<实际检出>"]
+```
 
 - `NO_REGISTERED` 时直接执行 `skein-cli resume`。`SINGLE` 时从工作区根执行 `skein-cli resume --project <列出的相对路径>`，跳过项目认领。
 - 多项目工作区（≥2 个已登记项目）：
   - 若有 `OWNED`，沿用本会话项目。否则列出 `AVAILABLE` 供用户选择。用户明确要换人时，再核对对应的 `CLAIMED` 项目及其认领时长。
-  - 选定 `AVAILABLE` 项目 → `skein-cli resume --project <相对路径>` 通过闸门后执行 `skein-cli projects claim <相对路径>` 开工。
-  - 用户明确要接手某个 `CLAIMED` 项目，且已确认原会话停止写入时，先用 `skein-cli resume --project <相对路径>` 核对现场，通过下方两项闸门后执行 `skein-cli projects claim <相对路径> --takeover`。
+  - 选定 `AVAILABLE` 项目 → `skein-cli resume --workspace "<根>" --project <相对路径> [--checkout "<检出>"]` 通过闸门后执行 `skein-cli projects claim <相对路径> --workspace "<根>" [--checkout "<检出>"]` 开工。
+  - 用户明确要接手某个 `CLAIMED` 项目，且已确认原会话停止写入时，先用 `resume` 核对现场，通过下方两项闸门后执行 `projects claim <路径> --takeover`。
   - 仅在需手动归还项目时跑 `skein-cli projects release <路径>`（原会话不可用且只想释放不接管时用 `--stopped <凭据>`）。
 - 同一个会话连续使用同一个稳定会话标识。CLI 自动使用 `SKEIN_SESSION_ID` 或 Codex 的 `CODEX_THREAD_ID`。其他客户端可传 `--session <标识>`；没有客户端标识时，本次会话生成一次 UUID 并在后续 `projects` 调用中复用。在已登记的子项目目录发起接手时，从所属工作区根执行同一流程，只处理该子项目。
 
 1. **运行 1 条汇总命令**（禁止手动拼一串 git/目录查询）：
    ```bash
-   skein-cli resume
+   skein-cli resume --workspace "<工作区根>" --project "<项目>" --checkout "<实际检出>"
    ```
-   它会自动输出：后台写入冲突检测、**仅当前子项目**的最小档案、Git 实时现场、活跃任务锚点、以及 `ai-memory`（或备选日志工具）外部留痕摘要。
+   它会自动输出：后台写入冲突检测、**仅当前项目**的最小档案、Git 实时现场、活跃任务锚点、以及 `ai-memory`（或备选日志工具）外部留痕摘要。项目档案名以根索引「档案」列为准（主项目可能是 `liam-fork.md`，不要求与目录同名）。
 
 2. **执行两项硬闸门判定**：
+   - **工作目录判定**：`--checkout` 只接受已确认绑定，或项目目录 / `repos/` 内（含其 Git 工作树）的检出。选错仓、链路断开或两个写会话指向同一检出时，Skein 会报具体原因并停止。普通 `resume`/`mark` **不会**自动写绑定；外部仓先由用户确认并执行 `project-bind`。
    - **现场占用判定（区分“窗口开着已停写”与“后台命令正在写”）**：
      - 若有 `[WARN_BG_ACTIVE]`、已知仍在写的后台命令或未解释的产物变化，先核查进程与产物。仅在确认持续写入或锁归属仍有疑问时暂停写入，必要时询问用户是否等待或终止。单次保存无需确认。（这是单任务中断冲突，不属于双 Agent 实时协作。）
      - 若仅是 A 的窗口开着但无后台写入 → **直接接手**，不要求用户关闭 A。
    - **任务定位判定**：
      - `TASK_ANCHOR: SINGLE`（唯一未完任务）→ **直接恢复**，不要多问一句。
      - `TASK_ANCHOR: MULTIPLE`（多个未完任务）→ **列出清单请用户选择**，选定后执行 `skein-cli resume --id <ID>`。
-     - `TASK_ANCHOR: NONE`（A 未留锚点即中断）→ 结合当前子项目最小档案 + Git 现场 + `ai-memory` 摘要（必要时仅重查中断前一小段未成结论的探索）重建现状。
+     - `TASK_ANCHOR: NONE`（A 未留锚点即中断）→ 结合当前项目最小档案 + Git 现场 + `ai-memory` 摘要（必要时仅重查中断前一小段未成结论的探索）重建现状。
+
+若简报提示 `[WARN_TASK_CHECKOUT]`，说明任务记录的实际检出与本次目录不同；不要静默切回主仓，先与用户确认实际写入目录。
 
 若简报提示约束、决定、排除项或假设被省略，且可能影响下一步，按任务运行 `skein-cli resume --id <ID> --full`。
 
@@ -48,6 +56,14 @@ description: 跨 Agent 接手、返场（A→B→A）或冷启动上手时加载
    4. 已排除的方案（严禁重复试错）
    5. 当前待验证假设
    6. 可直接执行的下一步
+
+## 独立私有库
+
+若根 `AGENTS.local.md` 有 `project_data.<项目相对路径>: <原 data_dir>`，从根执行的 `resume/mark/note/close/check --project` 会切换到该项目的 checkpoints 与 kb（`.skein-scope` 必须指向项目目录）。项目索引和认领仍在根库；不要为切换再复制子路由。
+
+## 收尾
+
+`close` 归档后会列出该任务登记的临时分支/工作树/测试材料及保留原因。Skein 不自动删除；确认清单、核对未提交与未合并内容后，再由 Git 或创建工具移除，并用 `temp-drop` 销账。
 
 ## 保护底线
 

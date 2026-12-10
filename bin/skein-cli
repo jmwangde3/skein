@@ -6,11 +6,31 @@
 set -euo pipefail
 shopt -s nullglob
 
-VERSION="2.1.1"
+VERSION="2.2.0"
 
+# 项目内统一用途目录：小写英文，多词连字符。首次使用时创建。
+SKEIN_PURPOSES="repos docs deliverables diagnostic-logs runtime verification temp-tests temp-artifacts"
+
+WS_OPT=""
+# workspace_inventory 填充；同样由它重置，避免 set -u 下调用方引用未定义数组。
+WS_TREES=()
 die() { printf '[SKEIN_ERR] %s\n' "$*" >&2; exit 2; }
 gap() { printf '[HANDOFF_GAP] %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
+
+# 每次命令进入项目上下文前清零，避免无 --project 的旧流程在 set -u 下引用未定义变量。
+reset_project_context() {
+  PROJECT_REL=""
+  PROJECT_DIR=""
+  PROJECT_BRIEF_NAME=""
+  PROJECT_GIT_COMMON=""
+  PROJECT_WORKDIR=""
+  PROJECT_CHECKOUT_COMMON=""
+  BOUND_REPO=""
+  BOUND_CHECKOUT=""
+  ANCHOR_MATCH_PROJECT=0
+  DETECTED_PROJECT=""
+}
 
 wp() {
   if command -v cygpath >/dev/null 2>&1; then
@@ -18,6 +38,14 @@ wp() {
   else
     printf '%s' "$1"
   fi
+}
+
+# Only convert path-shaped args; branch names and project-relative paths stay literal.
+native_path() {
+  case "$1" in
+    /*|[A-Za-z]:/*) wp "$1" ;;
+    *) printf '%s' "$1" ;;
+  esac
 }
 
 hash8() {
@@ -64,8 +92,14 @@ kv() {
 }
 
 load_route() {
-  SCOPE="$(find_scope || true)"
-  [ -n "$SCOPE" ] || gap "未找到 AGENTS.local.md（应在工作区根）。请先挂载 skein-init 执行建库。"
+  if [ -n "$WS_OPT" ]; then
+    [ -d "$WS_OPT" ] || gap "指定的工作区根不存在：$WS_OPT"
+    SCOPE="$(cd "$WS_OPT" && pwd -P)" || gap "无法进入指定的工作区根：$WS_OPT"
+    [ -f "$SCOPE/AGENTS.local.md" ] || gap "指定工作区根缺少 AGENTS.local.md：$(wp "$SCOPE")"
+  else
+    SCOPE="$(find_scope || true)"
+    [ -n "$SCOPE" ] || gap "未找到 AGENTS.local.md（应在工作区根）。请先挂载 skein-init 执行建库。"
+  fi
   LOCAL="$SCOPE/AGENTS.local.md"
   DATA_DIR="$(kv "$LOCAL" data_dir || true)"
   CKPT="$(kv "$LOCAL" checkpoints || true)"
@@ -131,6 +165,473 @@ independent_project_route() {
   [ -n "$owner" ] && [ "$owner" -ef "$project" ]
 }
 
+# Workspace 内路径存相对值，工作区外存绝对路径。绑定属于私有库，不进项目仓。
+store_path() {
+  local path="$1"
+  [ -n "$path" ] || return 0
+  path="$(cd "$path" && pwd -P)" || return 1
+  case "$path" in
+    "$SCOPE") printf '.' ;;
+    "$SCOPE"/*) printf '%s' "${path#"$SCOPE"/}" ;;
+    *) printf '%s' "$(wp "$path")" ;;
+  esac
+}
+
+git_top_of() {
+  local dir="$1" top
+  [ -d "$dir" ] || return 1
+  top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  [ -n "$top" ] || return 1
+  (cd "$top" && pwd -P)
+}
+
+git_common_dir() {
+  local dir="$1" common
+  [ -d "$dir" ] || return 1
+  common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  [ -n "$common" ] || return 1
+  (cd "$common" && pwd -P)
+}
+
+git_main_worktree() {
+  local dir="$1" first
+  IFS= read -r -d '' first < <(git -C "$dir" worktree list --porcelain -z 2>/dev/null) || return 1
+  [[ "$first" == "worktree "* ]] || return 1
+  first="${first#worktree }"
+  (cd "$first" && pwd -P)
+}
+
+# Git 只核对“实际检出目录”与“项目绑定仓”的关系，不负责搬运或清理。
+validate_checkout() {
+  local checkout="$1" project_dir="$2" bound_repo="$3" top common bound_common origin
+  [ -n "$checkout" ] || gap "缺少实际工作目录（--checkout）"
+  [ -d "$checkout" ] || gap "实际工作目录不存在：$(wp "$checkout")"
+  checkout="$(cd "$checkout" && pwd -P)" || gap "无法进入实际工作目录：$(wp "$checkout")"
+  [ -e "$checkout/.git" ] || gap "实际工作目录不是 Git 检出根（缺少 .git）：$(wp "$checkout")"
+  top="$(git_top_of "$checkout" 2>/dev/null || true)"
+  [ -n "$top" ] || gap "Git 工作树断链或无法读取：$(wp "$checkout")"
+  [ "$top" = "$checkout" ] || gap "请指定 Git 工作树根：$(wp "$checkout")（仓根为 $(wp "$top")）"
+  common="$(git_common_dir "$checkout" 2>/dev/null || true)"
+  [ -n "$common" ] || gap "无法读取 Git 公共目录：$(wp "$checkout")"
+  if [ -n "$bound_repo" ]; then
+    [ -d "$bound_repo" ] || gap "项目绑定的代码仓不存在：$(wp "$bound_repo")"
+    bound_common="$(git_common_dir "$bound_repo" 2>/dev/null || true)"
+    [ -n "$bound_common" ] || gap "项目绑定的代码仓不可读：$(wp "$bound_repo")"
+    [ "$common" = "$bound_common" ] ||
+      gap "所选检出目录与项目绑定的代码仓不是同一个 Git 仓：$(wp "$checkout")"
+  fi
+  origin="$(git_main_worktree "$checkout" 2>/dev/null || true)"
+  [ -n "$origin" ] || gap "无法定位 Git 主工作树：$(wp "$checkout")"
+  CHECKOUT_PATH="$checkout"
+  CHECKOUT_REPO="$origin"
+  CHECKOUT_COMMON="$common"
+}
+
+binding_dir() { printf '%s/facts/projects/bindings' "$KB"; }
+
+binding_get() {
+  local project="$1" dir f repo checkout
+  BOUND_REPO=""
+  BOUND_CHECKOUT=""
+  dir="$(binding_dir)"
+  [ -d "$dir" ] || return 1
+  for f in "$dir"/*.md; do
+    [ -f "$f" ] || continue
+    [ "$(kv "$f" project_path || true)" = "$project" ] || continue
+    repo="$(kv "$f" repo_path || true)"
+    checkout="$(kv "$f" checkout || true)"
+    case "$repo" in
+      "") ;;
+      .) repo="$SCOPE" ;;
+      /*|[A-Za-z]:/*) ;;
+      *) repo="$SCOPE/$repo" ;;
+    esac
+    case "$checkout" in
+      "") ;;
+      .) checkout="$SCOPE" ;;
+      /*|[A-Za-z]:/*) ;;
+      *) checkout="$SCOPE/$checkout" ;;
+    esac
+    BOUND_REPO="$repo"
+    BOUND_CHECKOUT="$checkout"
+    return 0
+  done
+  return 1
+}
+
+binding_set() {
+  local project="$1" repo="$2" checkout="$3" dir file tmp repo_store checkout_store
+  [ -n "$project" ] || return 1
+  dir="$(binding_dir)"
+  mkdir -p "$dir" || return 1
+  file="$dir/$(printf '%s' "$project" | hash8).md"
+  repo_store="$(store_path "$repo" 2>/dev/null || wp "$repo")"
+  checkout_store="$(store_path "$checkout" 2>/dev/null || wp "$checkout")"
+  tmp="$file.$$.tmp"
+  cat > "$tmp" <<EOF
+---
+schema_version: 1
+project_path: $project
+repo_path: ${repo_store:-.}
+checkout: ${checkout_store:-.}
+updated_at: $(now_iso)
+---
+EOF
+  mv -f "$tmp" "$file" || return 1
+  git -C "$KB" -c core.autocrlf=false add -- "facts/projects/bindings/${file##*/}" 2>/dev/null || true
+  if ! git -C "$KB" diff --cached --quiet -- "facts/projects/bindings/${file##*/}" 2>/dev/null; then
+    git -C "$KB" -c core.autocrlf=false -c user.name=skein -c user.email=skein@local \
+      commit -q --only -m "kb: bind project checkout" -- "facts/projects/bindings/${file##*/}" 2>/dev/null || true
+  fi
+}
+
+binding_checkout_owner() {
+  local checkout="$1" except="$2" dir f project path
+  dir="$(binding_dir)"
+  [ -d "$dir" ] || return 1
+  checkout="$(cd "$checkout" && pwd -P)" || return 1
+  for f in "$dir"/*.md; do
+    [ -f "$f" ] || continue
+    project="$(kv "$f" project_path || true)"
+    [ "$project" != "$except" ] || continue
+    path="$(kv "$f" checkout || true)"
+    case "$path" in
+      ""|.) continue ;;
+      /*|[A-Za-z]:/*) ;;
+      *) path="$SCOPE/$path" ;;
+    esac
+    [ -d "$path" ] || continue
+    [ "$(cd "$path" && pwd -P)" = "$checkout" ] && printf '%s' "$project" && return 0
+  done
+  # 尚未写绑定、但项目目录本身就是该检出的旧项目也要算占用。
+  local rel dir
+  while IFS= read -r rel; do
+    [ -n "$rel" ] && [ "$rel" != "$except" ] || continue
+    case "/$rel/" in /./) dir="$SCOPE" ;; *) dir="$SCOPE/$rel" ;; esac
+    [ -d "$dir" ] || continue
+    [ -n "${PROJECT_DIR:-}" ] && [ "$dir" -ef "$PROJECT_DIR" ] && continue
+    [ "$(cd "$dir" && pwd -P)" = "$checkout" ] && printf '%s' "$rel" && return 0
+  done < <(project_catalog)
+  return 1
+}
+
+detect_project_for_path() {
+  local path="$1" idx rel dir common count
+  DETECTED_PROJECT=""
+  idx="$KB/facts/projects/INDEX.md"
+  [ -f "$idx" ] || return 1
+  path="$(cd "$path" && pwd -P)" || return 1
+  while IFS=$'\t' read -r rel _; do
+    [ -n "$rel" ] || continue
+    case "/$rel/" in /./) dir="$SCOPE" ;; *) dir="$SCOPE/$rel" ;; esac
+    [ -d "$dir" ] || continue
+    dir="$(cd "$dir" && pwd -P)"
+    case "$path" in
+      "$dir"|"$dir"/*) DETECTED_PROJECT="$rel"; return 0 ;;
+    esac
+  done < <(project_index_rows "$idx")
+  common="$(git_common_dir "$path" 2>/dev/null || true)"
+  [ -n "$common" ] || return 1
+  while IFS=$'\t' read -r rel _; do
+    [ -n "$rel" ] || continue
+    case "/$rel/" in /./) dir="$SCOPE" ;; *) dir="$SCOPE/$rel" ;; esac
+    [ -d "$dir" ] || continue
+    [ "$(git_common_dir "$dir" 2>/dev/null || true)" = "$common" ] || continue
+    DETECTED_PROJECT="$rel"
+    return 0
+  done < <(project_index_rows "$idx")
+  return 1
+}
+
+resolve_project() {
+  local project="$1" dir
+  PROJECT_REL=""
+  PROJECT_DIR=""
+  PROJECT_BRIEF_NAME=""
+  PROJECT_GIT_COMMON=""
+  BOUND_REPO=""
+  BOUND_CHECKOUT=""
+  [ -n "$project" ] || gap "缺少项目相对路径（--project）"
+  grep -qxF -- "$project" < <(project_catalog) || gap "项目未登记为 READY 或 PARTIAL，或目录已不存在：$project"
+  case "/$project/" in
+    /./) dir="$SCOPE"; PROJECT_REL="." ;;
+    *//*|*/../*|*/./*|*\\*|*:*) gap "无效的工作区相对项目路径：$project" ;;
+    *) dir="$SCOPE/$project"; PROJECT_REL="$project" ;;
+  esac
+  [ -d "$dir" ] || gap "项目目录不存在：$project"
+  dir="$(cd "$dir" && pwd -P)"
+  case "$dir" in
+    "$SCOPE"|"$SCOPE"/*) ;;
+    *) gap "项目路径越出工作区根：$project" ;;
+  esac
+  if [ "$PROJECT_REL" = "." ]; then
+    [ "$dir" = "$SCOPE" ] || gap "项目路径指向其他目录：$project"
+  else
+    [ "$dir" = "$(cd "$SCOPE/$project" && pwd -P)" ] || gap "项目路径指向其他目录：$project"
+  fi
+  if [ -f "$dir/AGENTS.local.md" ] && ! independent_project_route "$dir"; then
+    gap "项目独立路由归属无效：$project"
+  fi
+  PROJECT_DIR="$dir"
+  set_project_brief_name
+  if binding_get "$PROJECT_REL"; then
+    [ -n "$BOUND_REPO" ] && [ -d "$BOUND_REPO" ] && PROJECT_GIT_COMMON="$(git_common_dir "$BOUND_REPO" 2>/dev/null || true)"
+  elif is_repo_root "$dir"; then
+    BOUND_REPO="$dir"
+    BOUND_CHECKOUT="$dir"
+    PROJECT_GIT_COMMON="$(git_common_dir "$dir" 2>/dev/null || true)"
+  fi
+}
+
+# 根路由可按项目精确指定私有库：project_data.<项目相对路径>: <data_dir>
+# 只切换该项目的检查点与知识库；项目索引与认领仍留在根库。
+apply_project_data_override() {
+  local override owner
+  [ -n "$PROJECT_REL" ] || return 0
+  override="$(kv "$LOCAL" "project_data.$PROJECT_REL" || true)"
+  [ -n "$override" ] || return 0
+  case "$override" in
+    /*|[A-Za-z]:/*) ;;
+    *) override="$SCOPE/$override" ;;
+  esac
+  [ -d "$override" ] || gap "project_data.$PROJECT_REL 指向的数据目录不存在：$override"
+  [ -f "$override/.skein-scope" ] ||
+    gap "project_data.$PROJECT_REL 缺少 .skein-scope，拒绝切换私有库：$override"
+  owner="$(head -n 1 "$override/.skein-scope" | tr -d '\r')"
+  [ -n "$owner" ] && [ "$owner" -ef "$PROJECT_DIR" ] ||
+    gap "project_data.$PROJECT_REL 的 .skein-scope 不属于项目目录：$(wp "$PROJECT_DIR")"
+  [ -d "$override/checkpoints" ] ||
+    gap "project_data.$PROJECT_REL 缺少 checkpoints：$override"
+  [ -d "$override/kb" ] ||
+    gap "project_data.$PROJECT_REL 缺少 kb：$override"
+  DATA_DIR="$override"
+  CKPT="$override/checkpoints"
+  KB="$override/kb"
+  BOARD="$override/board"
+  [ -d "$BOARD" ] || BOARD=""
+}
+
+# 项目索引档案列可指向与目录名不同的文件（如主项目目录下的 liam-fork.md）。
+# 列名兼容「档案」与旧表头的「库 / 档案」；单元格里带「本库 / 宿主工作区档案」等前缀时取反引号内的文件名。
+project_index_brief() {
+  local project="$1" idx="$KB/facts/projects/INDEX.md"
+  [ -f "$idx" ] || return 1
+  PROJECT_SELECTED_BRIEF="$project" awk -F'|' '
+    !header_done && /^\|/ && !/^\| \`/ {
+      for (i = 2; i < NF; i++) {
+        col = $i; gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", col);
+        if (col == "状态") status_col = i;
+        if (col == "相对路径") path_col = i;
+        if (col ~ /档案/) brief_col = i;
+      }
+      if (path_col) header_done = 1;
+      next;
+    }
+    /^\| `/ && NF >= 6 {
+      pc = path_col ? path_col : 3;
+      bc = brief_col ? brief_col : 4;
+      p = $pc; b = $bc;
+      gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", p);
+      if (match(b, /`[^`]*\.md`/)) {
+        b = substr(b, RSTART + 1, RLENGTH - 2);
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", b);
+      } else {
+        gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", b);
+      }
+      if (p == ENVIRON["PROJECT_SELECTED_BRIEF"] && length(b)) { print b; exit }
+    }
+  ' "$idx"
+}
+
+set_project_brief_name() {
+  local brief
+  PROJECT_BRIEF_NAME="$(basename "$PROJECT_DIR")"
+  if brief="$(project_index_brief "$PROJECT_REL" 2>/dev/null)" && [ -n "$brief" ]; then
+    brief="${brief%.md}"
+    case "$brief" in
+      */*|*\\*|..) gap "项目索引档案列包含非法路径：$brief" ;;
+      *) PROJECT_BRIEF_NAME="$brief" ;;
+    esac
+  fi
+}
+
+# 未绑定项目只接受项目目录、repos/ 或其 Git 关联工作树；外部仓须先显式 project-bind。
+project_allows_checkout() {
+  local project_dir="$1" checkout="$2" target common checkout_common
+  checkout="$(cd "$checkout" && pwd -P)" || return 1
+  checkout_common="$(git_common_dir "$checkout" 2>/dev/null || true)"
+  [ -n "$checkout_common" ] || return 1
+  for target in "$project_dir" "$project_dir/repos" "$project_dir"/repos/*/; do
+    [ -d "$target" ] || continue
+    is_repo_root "${target%/}" || continue
+    common="$(git_common_dir "${target%/}" 2>/dev/null || true)"
+    [ -n "$common" ] && [ "$common" = "$checkout_common" ] && return 0
+  done
+  return 1
+}
+
+# 取得项目的实际工作目录。无绑定代码仓的资料型项目使用项目目录。
+project_workdir() {
+  local checkout="$1" candidates=() dir
+  PROJECT_WORKDIR=""
+  PROJECT_CHECKOUT_COMMON=""
+  if [ -n "$checkout" ]; then
+    validate_checkout "$checkout" "$PROJECT_DIR" "${BOUND_REPO:-}"
+    if [ -z "$BOUND_REPO" ]; then
+      project_allows_checkout "$PROJECT_DIR" "$CHECKOUT_PATH" ||
+        gap "未绑定项目只接受项目目录或 repos/ 内的检出；外部仓请先运行 project-bind：$(wp "$CHECKOUT_PATH")"
+    fi
+    local owner
+    owner="$(binding_checkout_owner "$CHECKOUT_PATH" "$PROJECT_REL" || true)"
+    [ -z "$owner" ] || gap "检出目录已被项目 $owner 绑定：$(wp "$CHECKOUT_PATH")"
+    PROJECT_WORKDIR="$CHECKOUT_PATH"
+    PROJECT_CHECKOUT_COMMON="$CHECKOUT_COMMON"
+    return 0
+  fi
+  if [ -n "$BOUND_CHECKOUT" ]; then
+    [ -d "$BOUND_CHECKOUT" ] ||
+      gap "项目绑定的检出目录不存在：$(wp "$BOUND_CHECKOUT")；请用 --checkout 指定实际检出，或用 project-bind 更新绑定"
+    validate_checkout "$BOUND_CHECKOUT" "$PROJECT_DIR" "${BOUND_REPO:-}"
+    PROJECT_WORKDIR="$CHECKOUT_PATH"
+    PROJECT_CHECKOUT_COMMON="$CHECKOUT_COMMON"
+    return 0
+  fi
+  if is_repo_root "$PROJECT_DIR"; then
+    validate_checkout "$PROJECT_DIR" "$PROJECT_DIR" ""
+    PROJECT_WORKDIR="$CHECKOUT_PATH"
+    PROJECT_CHECKOUT_COMMON="$CHECKOUT_COMMON"
+    return 0
+  fi
+  if is_repo_root "$PROJECT_DIR/repos"; then
+    candidates+=("$PROJECT_DIR/repos")
+  fi
+  for dir in "$PROJECT_DIR"/repos/*/; do
+    [ -d "$dir" ] || continue
+    is_repo_root "${dir%/}" && candidates+=("${dir%/}")
+  done
+  if [ "${#candidates[@]}" -eq 1 ]; then
+    validate_checkout "${candidates[0]}" "$PROJECT_DIR" ""
+    PROJECT_WORKDIR="$CHECKOUT_PATH"
+    PROJECT_CHECKOUT_COMMON="$CHECKOUT_COMMON"
+    return 0
+  fi
+  if [ "${#candidates[@]}" -gt 1 ]; then
+    gap "项目有多个代码仓，请用 --checkout 指定实际检出：$(printf '%s ' "${candidates[@]#"$PROJECT_DIR"/}")"
+  fi
+  PROJECT_WORKDIR="$PROJECT_DIR"
+}
+
+create_project_layout() {
+  local scope="$1" project="$2" dir
+  case "$project" in
+    ""|.|..|*/*|*\\*|*:*|*$'\t'*|*$'\n'*) gap "无效项目名：$project" ;;
+  esac
+  dir="$scope/$project"
+  [ ! -e "$dir" ] || [ -d "$dir" ] || gap "项目路径已被文件占用：$(wp "$dir")"
+  mkdir -p "$dir" || gap "无法创建项目目录：$(wp "$dir")"
+}
+
+set_index_status() {
+  local idx="$1" rel="$2" status="$3" tmp
+  [ -f "$idx" ] || return 1
+  tmp="$idx.$$.tmp"
+  REL="$rel" STATUS="$status" awk '
+    BEGIN { FS = "|"; OFS = "|" }
+    /^\| `/ {
+      p = $3
+      gsub(/^[[:space:]`]+|[[:space:]`]+$/, "", p)
+      if (p == ENVIRON["REL"]) {
+        for (i = 2; i < NF; i++) {
+          v = $i
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+          if (v == "TODO" || v == "PARTIAL" || v == "READY" || v == "EXCLUDED") {
+            $i = " " ENVIRON["STATUS"] " "
+            break
+          }
+        }
+      }
+    }
+    { print }
+  ' "$idx" > "$tmp" && mv -f "$tmp" "$idx"
+}
+
+project_register() {
+  local project="$1" idx file brief brief_name
+  [ -n "$project" ] || return 0
+  idx="$KB/facts/projects/INDEX.md"
+  if ! project_index_rows "$idx" 2>/dev/null | cut -f1 | grep -qxF -- "$project"; then
+    refresh_workspace_index "$SCOPE" "$KB" "$(basename "$SCOPE")" "$project" || return 1
+  fi
+  set_index_status "$idx" "$project" PARTIAL || true
+  brief_name="$(basename "$project")"
+  if file="$(project_index_brief "$project" 2>/dev/null)" && [ -n "$file" ]; then
+    brief_name="${file%.md}"
+  fi
+  brief="$KB/facts/projects/${brief_name}.md"
+  if [ ! -f "$brief" ]; then
+    {
+      printf '# %s\n\n' "$brief_name"
+      printf -- '- 状态：PARTIAL\n'
+      printf -- '- 项目目录：`%s`\n' "$project"
+      printf -- '- 用途目录（按需创建）：`%s`\n\n' "$SKEIN_PURPOSES"
+      printf '## 定位\n待确认。项目目录与代码检出可分离；代码仓用 `skein-cli project-bind` 绑定。\n\n'
+      printf '## 入口\n- 待确认\n\n'
+      printf '## 缺口\n- 实际检出、运行命令与验证方式待确认。\n'
+    } > "$brief"
+  fi
+  git -C "$KB" -c core.autocrlf=false add -- "facts/projects/INDEX.md" "facts/projects/${brief_name}.md" 2>/dev/null || true
+  if ! git -C "$KB" diff --cached --quiet -- "facts/projects/INDEX.md" "facts/projects/${brief_name}.md" 2>/dev/null; then
+    git -C "$KB" -c core.autocrlf=false -c user.name=skein -c user.email=skein@local \
+      commit -q --only -m "kb: register project layout" -- \
+      "facts/projects/INDEX.md" "facts/projects/${brief_name}.md" 2>/dev/null || true
+  fi
+  return 0
+}
+
+temp_registry() { printf '%s/temp-objects.tsv' "$DATA_DIR"; }
+
+temp_register_row() {
+  local project="$1" task="$2" kind="$3" path="$4" purpose="$5" until="$6" reg
+  [ -n "$project" ] || return 0
+  reg="$(temp_registry)"
+  mkdir -p "$DATA_DIR" || return 0
+  [ -f "$reg" ] || printf '# project\ttask\tkind\tpath\tpurpose\tuntil\tcreated\tstate\n' > "$reg"
+  awk -F'\t' -v p="$project" -v t="$task" -v k="$kind" -v x="$path" '
+    $1 == p && $2 == t && $3 == k && $4 == x { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$reg" && return 0
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\tOPEN\n' \
+    "$project" "$task" "$kind" "$path" "$purpose" "$until" "$(now_iso)" >> "$reg"
+}
+
+temp_preview_scan() {
+  local scope="$1" idx="$2" rel dir count=0
+  [ -f "$idx" ] || return 0
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    case "/$rel/" in /./) continue ;; esac
+    for dir in "$scope/$rel"/temp-tests/*/ "$scope/$rel"/temp-artifacts/*/ "$scope/$rel"/temp-worktrees/*/; do
+      [ -d "$dir" ] || continue
+      printf -- '- %s（临时对象，待人工确认；Skein 不自动删除）\n' "${dir%/}"
+      count=$((count + 1))
+    done
+  done < <(project_index_rows "$idx" | cut -f1)
+  [ "$count" -gt 0 ] || say '- 无'
+}
+
+temp_drop_exact() {
+  local kind="$1" path="$2" project="${3:-}" reg tmp
+  reg="$(temp_registry)"
+  [ -f "$reg" ] || return 1
+  tmp="$reg.$$.tmp"
+  awk -F'\t' -v OFS='\t' -v k="$kind" -v x="$path" -v p="$project" '
+    /^#/ { print; next }
+    $3 == k && $4 == x && (p == "" || $1 == p) { next }
+    { print }
+  ' "$reg" > "$tmp" && mv -f "$tmp" "$reg"
+}
+
+
 project_index_rows() {
   local index="$1"
   [ -f "$index" ] || return 0
@@ -156,13 +657,13 @@ project_index_rows() {
 }
 
 current_repo_info() {
-  local origin configured_scope first
+  local origin configured_scope first start="${SKEIN_REPO_DIR:-$PWD}"
   BOUND_ID="$(kv "$LOCAL" worktree_task_id || true)"
-  REPO="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
+  REPO="$(git -C "$start" rev-parse --show-toplevel 2>/dev/null || true)"
   if [ -z "$REPO" ]; then
     REPO=""
     REPO_REL=""
-    REPO_NAME="$(basename "$PWD")"
+    REPO_NAME="$(basename "$start")"
     return 0
   fi
   REPO="$(cd "$REPO" && pwd -P)"
@@ -177,7 +678,15 @@ current_repo_info() {
     configured_scope="$(cd "${configured_scope:-$SCOPE}" && pwd -P)" || gap "路由中的 scope 不存在"
   fi
   REPO_NAME="$(basename "$ORIGIN_REPO")"
-  if [ "$ORIGIN_REPO" = "$configured_scope" ]; then
+  if [ -n "$PROJECT_DIR" ]; then
+    case "$ORIGIN_REPO" in
+      "$PROJECT_DIR") REPO_REL="." ;;
+      "$PROJECT_DIR"/*) REPO_REL="${ORIGIN_REPO#"$PROJECT_DIR"/}" ;;
+      "$configured_scope") REPO_REL="." ;;
+      "$configured_scope"/*) REPO_REL="${ORIGIN_REPO#"$configured_scope"/}" ;;
+      *) REPO_REL="$(wp "$ORIGIN_REPO")" ;;
+    esac
+  elif [ "$ORIGIN_REPO" = "$configured_scope" ]; then
     REPO_REL="."
   else
     REPO_REL="${ORIGIN_REPO#"$configured_scope"/}"
@@ -254,13 +763,33 @@ PY
 
 # Restrict checkpoint lookup to this working directory. Older v2 checkpoints
 # already contain repo_path, including those whose repo_rel was incorrectly ".".
+# resume --project 可按项目列出全部检出；mark/note 仍按实际 checkout 精确匹配。
 anchor_here() {
-  local path
+  local path project
   path="$(kv "$1" repo_path || true)"
+  project="$(kv "$1" project_path || true)"
+  if [ -n "$PROJECT_REL" ]; then
+    if [ -n "$project" ]; then
+      [ "$project" = "$PROJECT_REL" ] || return 1
+      if [ "${ANCHOR_MATCH_PROJECT:-0}" -eq 1 ]; then return 0; fi
+      [ -z "$path" ] || [ "$path" = "$ANCHOR_PATH" ]
+      return
+    fi
+    if [ -n "$path" ]; then
+      [ "$path" = "$ANCHOR_PATH" ] && return 0
+      if [ "${ANCHOR_MATCH_PROJECT:-0}" -eq 1 ] && [ -n "${PROJECT_GIT_COMMON:-}" ] && [ -d "$path" ]; then
+        [ "$(git_common_dir "$path" 2>/dev/null || true)" = "$PROJECT_GIT_COMMON" ] && return 0
+      fi
+      return 1
+    fi
+    [ -z "${BOUND_ID:-}" ] && { grep -qxF "repo_rel: ${REPO_REL:-.}" "$1" ||
+      grep -qxF "repo_rel: $PROJECT_REL" "$1"; }
+    return
+  fi
   if [ -n "$path" ]; then
     [ "$path" = "$ANCHOR_PATH" ]
   else
-    [ -z "$BOUND_ID" ] && [ "${REPO:-}" = "${ORIGIN_REPO:-}" ] &&
+    [ -z "${BOUND_ID:-}" ] && [ "${REPO:-}" = "${ORIGIN_REPO:-}" ] &&
       grep -qxF "repo_rel: ${REPO_REL:-.}" "$1"
   fi
 }
@@ -272,11 +801,11 @@ validate_id() {
 select_anchors() {
   local id="$1" f
   MATCHES=()
-  ANCHOR_PATH="$(wp "${REPO:-$PWD}")"
-  if [ -n "$BOUND_ID" ] && [ -n "$id" ] && [ "$id" != "$BOUND_ID" ]; then
+  ANCHOR_PATH="$(wp "${REPO:-${PROJECT_WORKDIR:-$PWD}}")"
+  if [ -n "${BOUND_ID:-}" ] && [ -n "$id" ] && [ "$id" != "$BOUND_ID" ]; then
     gap "此工作树绑定任务 $BOUND_ID"
   fi
-  id="${id:-$BOUND_ID}"
+  id="${id:-${BOUND_ID:-}}"
   if [ -n "$id" ]; then
     validate_id "$id"
     f="$CKPT/$id.md"
@@ -509,7 +1038,7 @@ PY
 
 refresh_workspace_index() {
   local scope="$1" kb="$2" name="$3" repo_list="$4" rel
-  local idx="$kb/facts/projects/INDEX.md"
+  local idx="$kb/facts/projects/INDEX.md" generated=()
   if [ -n "$repo_list" ]; then
     local tmp="$idx.$$.tmp" additions="$idx.$$.rows" rows layout=standard
     rows="$(project_index_rows "$idx")"
@@ -522,13 +1051,14 @@ refresh_workspace_index() {
       while IFS= read -r rel; do
         [ -n "$rel" ] || continue
         if [[ $'\n'"$rows" == *$'\n'"$rel"$'\t'* ]]; then continue; fi
-        local base file
+        local base file status="TODO"
         if [ "$rel" = "." ]; then base="$name"; else base="$(basename "$rel")"; fi
         file="${base}.md"
+        if [ -d "$scope/$rel" ] && ! is_repo_root "$scope/$rel"; then status="PARTIAL"; fi
         case "$layout" in
-          legacy) printf '| `%s` | `%s` | %s | TODO | - |\n' "$base" "$rel" "$file" ;;
-          library) printf '| `%s` | `%s` | %s | %s | TODO |\n' "$base" "$rel" '待确认' "$file" ;;
-          *) printf '| `%s` | `%s` | %s | TODO |\n' "$base" "$rel" "$file" ;;
+          legacy) printf '| `%s` | `%s` | %s | %s | - |\n' "$base" "$rel" "$file" "$status" ;;
+          library) printf '| `%s` | `%s` | %s | %s | %s |\n' "$base" "$rel" '待确认' "$file" "$status" ;;
+          *) printf '| `%s` | `%s` | %s | %s |\n' "$base" "$rel" "$file" "$status" ;;
         esac
       done <<< "$repo_list"
     } > "$additions"
@@ -570,11 +1100,12 @@ refresh_workspace_index() {
 }
 
 cmd_init() {
-  local workspace="" data_home="" organize_file="" init_git=0 with_trae=0 adopt_existing=0 update_rules=0 plan=0
+  local workspace="" data_home="" organize_file="" init_git=0 with_trae=0 adopt_existing=0 update_rules=0 plan=0 project_name=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --workspace)      [ $# -ge 2 ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
       --data)           [ $# -ge 2 ] || die "缺 --data"; data_home="$2"; shift 2 ;;
+      --project)        [ $# -ge 2 ] || die "缺 --project 项目名"; project_name="$2"; shift 2 ;;
       --git-init)       init_git=1; shift ;;
       --trae)           with_trae=1; shift ;;
       --adopt-existing) adopt_existing=1; shift ;;
@@ -583,9 +1114,10 @@ cmd_init() {
       --organize)       [ $# -ge 2 ] || die "缺 --organize 清单"; organize_file="$2"; shift 2 ;;
       -h|--help)
         cat <<'EOF'
-用法：skein-cli init [--workspace <目录>] [--data <数据家>] [--git-init] [--trae] [--adopt-existing] [--update-rules] [--plan] [--organize <JSON清单>]
+用法：skein-cli init [--workspace <目录>] [--data <数据家>] [--project <首项目名>] [--git-init] [--trae] [--adopt-existing] [--update-rules] [--plan] [--organize <JSON清单>]
   --workspace       工作区根目录（默认当前目录）
   --data            私有数据目录根（默认 ~/skein-data 或 $SKEIN_DATA_HOME）
+  --project         首项目目录名；新空工作区默认使用工作区目录名，只建一层
   --git-init        若工作区根尚非 Git 仓且内部无子仓，则自动执行 git init
   --trae            额外生成 TRAE CN 项目规则 .trae/rules/project_rules.md
   --adopt-existing  就地收编已有老数据目录（默认保留 AGENTS.md 原有 skein-rules 块不覆盖）
@@ -603,6 +1135,15 @@ EOF
   local scope name
   scope="$(cd "$workspace" && pwd -P)"
   name="$(basename "$scope")"
+  local initial_empty=0 p="" base
+  for p in "$scope"/*; do
+    [ -e "$p" ] || continue
+    base="${p##*/}"
+    case "$base" in AGENTS.md|AGENTS.local.md|CLAUDE.md|GEMINI.md) continue ;; esac
+    initial_empty=0
+    break
+  done
+  [ -n "$p" ] || initial_empty=1
 
   local nested="" f rel repo_list route_kind path
   if [ -n "$organize_file" ]; then
@@ -659,6 +1200,14 @@ EOF
       case $'\n'"$repo_list"$'\n' in *$'\n'"$rel"$'\n'*|*$'\n'"$rel/"*) continue ;; esac
       printf -- '- %q\n' "$rel"
     done
+    if [ -f "$scope/AGENTS.local.md" ]; then
+      local plan_kb
+      plan_kb="$(kv "$scope/AGENTS.local.md" kb || true)"
+      if [ -n "$plan_kb" ] && [ -f "$plan_kb/facts/projects/INDEX.md" ]; then
+        say '--- TEMP_REVIEW_CANDIDATES ---'
+        temp_preview_scan "$scope" "$plan_kb/facts/projects/INDEX.md"
+      fi
+    fi
     if [ -n "$nested" ]; then printf '\n待核对的子路由：\n%s' "$nested"; fi
     return 0
   fi
@@ -816,6 +1365,20 @@ EOF
     organize_apply_plan "$scope" "$organize_file" apply || return 1
     repo_list="$(discover_projects "$scope")"
   fi
+  local scaffolded=""
+  if [ -n "$project_name" ] || { [ -z "$repo_list" ] && [ "$init_git" -eq 0 ] && [ "$initial_empty" -eq 1 ]; }; then
+    [ -n "$project_name" ] || project_name="$name"
+    if ! grep -qxF -- "$project_name" <<< "$repo_list"; then
+      create_project_layout "$scope" "$project_name"
+      if [ -n "$repo_list" ]; then
+        repo_list="${repo_list}"$'\n'"$project_name"
+      else
+        repo_list="$project_name"
+      fi
+      scaffolded="$project_name"
+      say "已建立首项目：$(wp "$scope/$project_name")（用途目录按需创建：$SKEIN_PURPOSES）"
+    fi
+  fi
   if [ -z "$repo_list" ] && [ "$init_git" -eq 1 ]; then
     git -C "$scope" init -q
     grep -qxF '/AGENTS.local.md' "$scope/.gitignore" 2>/dev/null || printf '\n/AGENTS.local.md\n' >> "$scope/.gitignore"
@@ -824,6 +1387,12 @@ EOF
   fi
 
   refresh_workspace_index "$scope" "$kb" "$name" "$repo_list"
+  if [ -n "$scaffolded" ]; then
+    SCOPE="$scope"
+    KB="$kb"
+    DATA_DIR="$d"
+    project_register "$scaffolded" || true
+  fi
 
   local has_aimem="未安装" has_kanban="未安装" has_qmd="未安装"
   command -v ai-memory >/dev/null 2>&1 && has_aimem="已就绪"
@@ -833,8 +1402,72 @@ EOF
   say "=== Skein v2 建库完成 ==="
   say "路由：$(wp "$local_file")"
   say "数据：$(wp "$d")"
+  [ -z "$scaffolded" ] || say "首项目：$(wp "$scope/$scaffolded")（工作区／项目／用途按需分层；代码仓放入 repos/ 或另行绑定）"
   say "外部工具：ai-memory=$has_aimem | kanban-md=$has_kanban | qmd=$has_qmd"
   say "下一步：为确认纳入范围的活跃子仓写最小档案（≤2KB），然后跑 skein-cli check --strict 验收，建完即卸载 skein-init。"
+}
+
+cmd_project_new() {
+  local workspace="" project="" repo="" arg
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --workspace) [ $# -ge 2 ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
+      --repo)      [ $# -ge 2 ] || die "缺 --repo"; repo="$2"; shift 2 ;;
+      -h|--help)
+        say '用法：skein-cli project-new <项目名> [--workspace <工作区根>] [--repo <已有代码仓>]'
+        say '按“工作区／项目／用途”建首项目或并排的新项目；--repo 只登记绑定，不复制或移动代码仓。'
+        return ;;
+      -*) die "未知参数：$1" ;;
+      *) [ -z "$project" ] || die "一次只建一个项目"; project="$1"; shift ;;
+    esac
+  done
+  [ -n "$project" ] || die "用法：skein-cli project-new <项目名> [--workspace <工作区根>] [--repo <已有代码仓>]"
+  if [ -n "$workspace" ]; then WS_OPT="$workspace"; fi
+  load_route
+  [ "$PWD" -ef "$SCOPE" ] || [ -n "$WS_OPT" ] || gap "请在工作区根执行 project-new"
+  create_project_layout "$SCOPE" "$project"
+  project_register "$project" || return 1
+  if [ -n "$repo" ]; then
+    resolve_project "$project"
+    validate_checkout "$repo" "$PROJECT_DIR" ""
+    local owner
+    owner="$(binding_checkout_owner "$CHECKOUT_PATH" "$PROJECT_REL" || true)"
+    [ -z "$owner" ] || gap "检出目录已被项目 $owner 绑定：$(wp "$CHECKOUT_PATH")"
+    binding_set "$PROJECT_REL" "$CHECKOUT_REPO" "$CHECKOUT_PATH" || gap "项目绑定写入失败"
+    say "PROJECT_BOUND project=$PROJECT_REL repo=$(wp "$CHECKOUT_REPO") checkout=$(wp "$CHECKOUT_PATH")"
+  fi
+  if [ "$(project_index_rows "$KB/facts/projects/INDEX.md" | wc -l | tr -d ' ')" -ge 2 ]; then
+    mkdir -p "$SCOPE/shared"
+    say "多项目工作区已保留共享资料目录：$(wp "$SCOPE/shared")"
+  fi
+  say "PROJECT_READY project=$project dir=$(wp "$SCOPE/$project")"
+  say "提示：档案状态为 PARTIAL；确认入口和验证方式后改为 READY，再跑 skein-cli check --project $project --strict。"
+}
+
+cmd_project_bind() {
+  local workspace="" project="" checkout="" arg
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --workspace) [ $# -ge 2 ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
+      --checkout)  [ $# -ge 2 ] || die "缺 --checkout"; checkout="$2"; shift 2 ;;
+      -h|--help)
+        say '用法：skein-cli project-bind <项目相对路径> --checkout <实际检出目录> [--workspace <工作区根>]'
+        say '绑定只写工作区私有库；Git 只核对检出目录与代码仓的关系，不改动代码仓。'
+        return ;;
+      -*) die "未知参数：$1" ;;
+      *) [ -z "$project" ] || die "一次只绑定一个项目"; project="$1"; shift ;;
+    esac
+  done
+  [ -n "$project" ] && [ -n "$checkout" ] || die "用法：skein-cli project-bind <项目> --checkout <目录>"
+  if [ -n "$workspace" ]; then WS_OPT="$workspace"; fi
+  load_route
+  resolve_project "$project"
+  validate_checkout "$checkout" "$PROJECT_DIR" "${BOUND_REPO:-}"
+  local owner
+  owner="$(binding_checkout_owner "$CHECKOUT_PATH" "$PROJECT_REL" || true)"
+  [ -z "$owner" ] || gap "检出目录已被项目 $owner 绑定：$(wp "$CHECKOUT_PATH")"
+  binding_set "$PROJECT_REL" "$CHECKOUT_REPO" "$CHECKOUT_PATH" || gap "项目绑定写入失败"
+  say "PROJECT_BOUND project=$PROJECT_REL repo=$(wp "$CHECKOUT_REPO") checkout=$(wp "$CHECKOUT_PATH")"
 }
 
 cmd_organize() {
@@ -1022,14 +1655,31 @@ PY
   fi
 }
 
-# Enumerate the registered repos, then let Git locate their linked worktrees.
+# Enumerate registered repos, project bindings, and nested repos, then let Git locate linked worktrees.
 workspace_inventory() {
-  local idx="$KB/facts/projects/INDEX.md" rel dir field path known
+  local idx="$KB/facts/projects/INDEX.md" rel dir field path known project_dir
   local repos=()
   WS_TREES=()
   if [ -f "$idx" ]; then
     while IFS= read -r rel; do
-      [ -n "$rel" ] && [ "$rel" != "." ] && repos+=("$SCOPE/$rel")
+      [ -n "$rel" ] && [ "$rel" != "." ] || continue
+      project_dir="$SCOPE/$rel"
+      [ -d "$project_dir" ] || continue
+      if is_repo_root "$project_dir"; then
+        repos+=("$project_dir")
+      else
+        if binding_get "$rel"; then
+          [ -z "$BOUND_REPO" ] || [ ! -d "$BOUND_REPO" ] || repos+=("$BOUND_REPO")
+          [ -z "$BOUND_CHECKOUT" ] || [ ! -d "$BOUND_CHECKOUT" ] || repos+=("$BOUND_CHECKOUT")
+        fi
+        if is_repo_root "$project_dir/repos"; then
+          repos+=("$project_dir/repos")
+        fi
+        for dir in "$project_dir"/repos/*/; do
+          [ -d "$dir" ] || continue
+          is_repo_root "${dir%/}" && repos+=("${dir%/}")
+        done
+      fi
     done < <(project_index_rows "$idx" | cut -f1)
   fi
   # Preserve discovery of older, standalone checkouts in this layout.
@@ -1092,19 +1742,23 @@ workspace_tasks() {
 }
 
 cmd_mark() {
-  load_route
-  current_repo_info
-  local id="" goal="" next="" constraint=""
+  reset_project_context
+  local id="" goal="" next="" constraint="" project="" checkout="" workspace="" start
   while [ $# -gt 0 ]; do
     case "$1" in
-      --id)         id="$2"; shift 2 ;;
+      --id|--task)  id="$2"; shift 2 ;;
       --goal)       goal="$2"; shift 2 ;;
       --next)       next="$2"; shift 2 ;;
       --constraint) constraint="$2"; shift 2 ;;
+      --project)    [ $# -ge 2 ] && [ -n "$2" ] || die "缺项目相对路径"; project="$2"; shift 2 ;;
+      --checkout)   [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --checkout"; checkout="$2"; shift 2 ;;
+      --workspace)  [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
       -h|--help)
         cat <<'EOF'
 用法：skein-cli mark --goal "<目标>" --next "<下一步>" [--id <任务ID>] [--constraint "<约束>"]
+       [--workspace <工作区根> --project <项目> [--checkout <实际检出>]]
   --id  可选；单任务现场自动生成或复用。多任务现场或需新建独立任务时，传入尚未存在的新 ID 即可创建。
+  --project / --checkout  从显式工作区根绑定项目与实际检出，不复制私有路由。
 EOF
         exit 0 ;;
       *) die "未知参数：$1" ;;
@@ -1112,6 +1766,31 @@ EOF
   done
   [ -n "$goal" ] || die "必须提供 --goal"
   [ -n "$next" ] || next="待定"
+  [ -z "$workspace" ] || WS_OPT="$workspace"
+  load_route
+  if [ -n "$project" ]; then
+    resolve_project "$project"
+    apply_project_data_override
+    project_workdir "$checkout"
+    cd "$PROJECT_WORKDIR" || gap "无法进入项目工作目录：$(wp "$PROJECT_WORKDIR")"
+    SKEIN_REPO_DIR="$PROJECT_WORKDIR"
+    PROJECT_GIT_COMMON="${PROJECT_CHECKOUT_COMMON:-$PROJECT_GIT_COMMON}"
+    ANCHOR_MATCH_PROJECT=0
+    current_repo_info
+  else
+    if [ -n "$WS_OPT" ]; then cd "$SCOPE" || gap "无法进入工作区根"; fi
+    start="${SKEIN_REPO_DIR:-$PWD}"
+    if detect_project_for_path "$start"; then
+      PROJECT_REL="$DETECTED_PROJECT"
+      case "/$PROJECT_REL/" in /./) PROJECT_DIR="$SCOPE" ;; *) PROJECT_DIR="$SCOPE/$PROJECT_REL" ;; esac
+      PROJECT_BRIEF_NAME="$(basename "$PROJECT_DIR")"
+      set_project_brief_name
+      PROJECT_GIT_COMMON="$(git_common_dir "$PROJECT_DIR" 2>/dev/null || true)"
+      apply_project_data_override
+    fi
+    ANCHOR_MATCH_PROJECT=0
+    current_repo_info
+  fi
 
   mkdir -p "$CKPT"
   select_anchors "$id"
@@ -1127,26 +1806,33 @@ EOF
     say "ANCHOR_OK task_id=$(basename "$existing" .md) reused=1（已保留记录，变更用 note）"
     return 0
   fi
-  id="${id:-$BOUND_ID}"
+  id="${id:-${BOUND_ID:-}}"
   [ -n "$id" ] || id="${REPO_NAME}-$(date '+%Y%m%d-%H%M%S')-$$"
 
   [ ! -e "$CKPT/done/$id.md" ] || gap "任务 $id 已归档，请为新任务指定新 ID"
   local target="$CKPT/${id}.md"
-  local head_sha="none" branch="none"
+  local head_sha="none" branch="none" project_fields="" checkout_path
+  checkout_path="$(wp "${REPO:-${PROJECT_WORKDIR:-$PWD}}")"
   if [ -n "$REPO" ]; then
     head_sha="$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo 'unborn')"
     branch="$(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'unborn')"
+  fi
+  if [ -n "$PROJECT_REL" ]; then
+    project_fields="project_path: $PROJECT_REL
+project_dir: $(wp "$PROJECT_DIR")
+checkout_path: $checkout_path
+"
   fi
 
   local tmp="${target}.$$.tmp"
   cat > "$tmp" <<EOF
 ---
-schema_version: 2
+schema_version: 3
 task_id: $id
 status: ACTIVE
 repo_rel: ${REPO_REL:-.}
-repo_path: $(wp "${REPO:-$PWD}")
-branch: $branch
+repo_path: $checkout_path
+${project_fields}branch: $branch
 base_head: $head_sha
 updated_at: $(now_iso)
 ---
@@ -1177,22 +1863,50 @@ EOF
 }
 
 cmd_note() {
-  load_route
-  current_repo_info
-  local id="" ntype="decision" text=""
+  reset_project_context
+  local id="" ntype="decision" text="" project="" checkout="" workspace="" start
   while [ $# -gt 0 ]; do
     case "$1" in
-      --id)   id="$2"; shift 2 ;;
+      --id|--task) id="$2"; shift 2 ;;
       --type) ntype="$2"; shift 2 ;;
+      --project) [ $# -ge 2 ] && [ -n "$2" ] || die "缺项目相对路径"; project="$2"; shift 2 ;;
+      --checkout) [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --checkout"; checkout="$2"; shift 2 ;;
+      --workspace) [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
       -h|--help)
         cat <<'EOF'
 用法：skein-cli note --type <goal|constraint|decision|excluded|hypothesis|next> [--id <任务ID>] "<内容>"
+       [--workspace <工作区根> --project <项目> [--checkout <实际检出>]]
 EOF
         exit 0 ;;
       *) text="${text}${text:+ }$1"; shift ;;
     esac
   done
   [ -n "$text" ] || die "缺少记录内容"
+  [ -z "$workspace" ] || WS_OPT="$workspace"
+  load_route
+  if [ -n "$project" ]; then
+    resolve_project "$project"
+    apply_project_data_override
+    project_workdir "$checkout"
+    cd "$PROJECT_WORKDIR" || gap "无法进入项目工作目录：$(wp "$PROJECT_WORKDIR")"
+    SKEIN_REPO_DIR="$PROJECT_WORKDIR"
+    PROJECT_GIT_COMMON="${PROJECT_CHECKOUT_COMMON:-$PROJECT_GIT_COMMON}"
+    ANCHOR_MATCH_PROJECT=0
+    current_repo_info
+  else
+    if [ -n "$WS_OPT" ]; then cd "$SCOPE" || gap "无法进入工作区根"; fi
+    start="${SKEIN_REPO_DIR:-$PWD}"
+    if detect_project_for_path "$start"; then
+      PROJECT_REL="$DETECTED_PROJECT"
+      case "/$PROJECT_REL/" in /./) PROJECT_DIR="$SCOPE" ;; *) PROJECT_DIR="$SCOPE/$PROJECT_REL" ;; esac
+      PROJECT_BRIEF_NAME="$(basename "$PROJECT_DIR")"
+      set_project_brief_name
+      PROJECT_GIT_COMMON="$(git_common_dir "$PROJECT_DIR" 2>/dev/null || true)"
+      apply_project_data_override
+    fi
+    ANCHOR_MATCH_PROJECT=0
+    current_repo_info
+  fi
 
   select_anchors "$id"
   [ "${#MATCHES[@]}" -eq 1 ] || gap "当前现场匹配 ${#MATCHES[@]} 个任务，请用 --id 指定或先 mark"
@@ -1225,21 +1939,58 @@ EOF
 }
 
 cmd_close() {
-  case "${1:-}" in
-    -h|--help)
-      say '用法：skein-cli close <task_id>'
-      say '关闭并归档指定任务（若 done/ 下已有同名归档则保留原文件并停止）。'
-      return 0 ;;
-  esac
-  load_route
-  local id="${1:-}"
+  reset_project_context
+  local id="" project="" checkout="" workspace=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help)
+        say '用法：skein-cli close <task_id> [--workspace <工作区根>] [--project <项目> [--checkout <实际检出>]]'
+        say '关闭并归档指定任务（若 done/ 下已有同名归档则保留原文件并停止）；只列出该任务的临时对象，不删除。'
+        return 0 ;;
+      --workspace) [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
+      --project)   [ $# -ge 2 ] && [ -n "$2" ] || die "缺项目相对路径"; project="$2"; shift 2 ;;
+      --checkout)  [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --checkout"; checkout="$2"; shift 2 ;;
+      -*) die "未知参数：$1" ;;
+      *) [ -z "$id" ] || die "一次只关闭一个任务"; id="$1"; shift ;;
+    esac
+  done
   [ -n "$id" ] || die "用法：skein-cli close <task_id>"
+  [ -z "$workspace" ] || WS_OPT="$workspace"
+  load_route
   validate_id "$id"
+  if [ -n "$checkout" ] && [ -z "$project" ]; then
+    gap "--checkout 需要同时指定 --project"
+  fi
+  if [ -n "$project" ]; then
+    resolve_project "$project"
+    apply_project_data_override
+    if [ -n "$checkout" ]; then
+      project_workdir "$checkout"
+      cd "$PROJECT_WORKDIR" || gap "无法进入项目工作目录"
+      SKEIN_REPO_DIR="$PROJECT_WORKDIR"
+    fi
+    ANCHOR_MATCH_PROJECT=1
+    ANCHOR_PATH="$(wp "${PROJECT_WORKDIR:-$PROJECT_DIR}")"
+  elif [ -n "$WS_OPT" ]; then
+    cd "$SCOPE" || gap "无法进入工作区根"
+  fi
+  if [ -z "$project" ] && detect_project_for_path "$PWD"; then
+    PROJECT_REL="$DETECTED_PROJECT"
+    case "/$PROJECT_REL/" in /./) PROJECT_DIR="$SCOPE" ;; *) PROJECT_DIR="$SCOPE/$PROJECT_REL" ;; esac
+    PROJECT_BRIEF_NAME="$(basename "$PROJECT_DIR")"
+    set_project_brief_name
+    apply_project_data_override
+    ANCHOR_MATCH_PROJECT=0
+    ANCHOR_PATH="$(wp "$PWD")"
+  fi
   local bound
   bound="$(kv "$LOCAL" worktree_task_id || true)"
   [ -z "$bound" ] || [ "$bound" = "$id" ] || gap "此工作树绑定任务 $bound"
   local src="$CKPT/${id}.md"
   [ -f "$src" ] || gap "任务不存在：$src"
+  if [ -n "$project" ]; then
+    anchor_here "$src" || gap "任务 $id 不属于所选项目 $project"
+  fi
   mkdir -p "$CKPT/done"
   local archived="$CKPT/done/$id.md"
   [ ! -e "$archived" ] || gap "任务 $id 已有归档，保留活跃记录及历史文件"
@@ -1253,6 +2004,640 @@ cmd_close() {
     rm -f "$src"
   ) || gap "归档未完成，保留现有任务记录"
   say "CLOSED task_id=$id"
+  local reg temp_rows
+  reg="$(temp_registry)"
+  if [ -f "$reg" ]; then
+    temp_rows="$(awk -F'\t' -v t="$id" -v p="${PROJECT_REL:-}" '$2 == t && $8 != "DROPPED" && (p == "" || $1 == p) {
+      printf "- %s | %s | %s | %s\n", $3, $4, $5, $6
+    }' "$reg")"
+    if [ -n "$temp_rows" ]; then
+      say ""
+      say "--- TEMP_OBJECTS (task $id) ---"
+      printf '%s\n' "$temp_rows"
+      say "提示：确认清单并核对未提交/未合并内容后，由你或创建工具移除；Skein 不自动删除。移除实体后运行 skein-cli temp-drop --task $id --path <路径> 销账。"
+    fi
+  fi
+}
+
+cmd_temp() {
+  reset_project_context
+  local action="${1:-list}" project="" checkout="" workspace="" task="" kind="" path="" purpose="" until="" create=1 py
+  [ $# -eq 0 ] || shift
+  case "$action" in
+    list|add|drop) ;;
+    -h|--help) say '用法：skein-cli temp <list|add|drop> ...（list 只读预览，add 只登记/建目录，drop 仅在实体已移除后销账）'; return ;;
+    *) die "未知临时对象操作：$action" ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --workspace) [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
+      --project)   [ $# -ge 2 ] && [ -n "$2" ] || die "缺项目相对路径"; project="$2"; shift 2 ;;
+      --checkout)  [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --checkout"; checkout="$2"; shift 2 ;;
+      --task)      [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --task"; task="$2"; shift 2 ;;
+      --kind)      [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --kind"; kind="$2"; shift 2 ;;
+      --path)      [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --path"; path="$2"; shift 2 ;;
+      --purpose)   [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --purpose"; purpose="$2"; shift 2 ;;
+      --until)     [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --until"; until="$2"; shift 2 ;;
+      --no-create) create=0; shift ;;
+      *) die "未知参数：$1" ;;
+    esac
+  done
+  [ -z "$workspace" ] || WS_OPT="$workspace"
+  load_route
+  if [ -n "$checkout" ]; then
+    if [ -z "$project" ]; then
+      detect_project_for_path "$checkout" && project="$DETECTED_PROJECT"
+    fi
+  elif [ -z "$project" ]; then
+    detect_project_for_path "$PWD" && project="$DETECTED_PROJECT"
+  fi
+  if [ -n "$project" ]; then
+    resolve_project "$project"
+    if [ -n "$checkout" ]; then
+      project_workdir "$checkout"
+    fi
+  fi
+  if [ "$action" = add ] || [ "$action" = drop ]; then
+    [ -n "$project" ] || gap "temp $action 需要 --project（从工作区根选择项目）"
+    [ -n "$task" ] || gap "temp $action 需要 --task <任务ID>"
+  fi
+  if [ "$action" = add ]; then
+    [ -n "$kind" ] || gap "temp add 需要 --kind"
+    [ -n "$purpose" ] || gap "temp add 需要 --purpose"
+    [ -n "$until" ] || gap "temp add 需要 --until（结束条件）"
+  fi
+  if [ "$action" = drop ]; then
+    [ -n "$path" ] || gap "temp drop 需要 --path"
+  fi
+  py="$(command -v python3 || command -v python || true)"
+  [ -n "$py" ] || gap "临时对象登记需要 Python 3"
+  local path_native
+  path_native="$(native_path "$path")"
+  PYTHONIOENCODING=utf-8 "$py" -X utf8 - \
+    "$(wp "$SCOPE")" "$(wp "$DATA_DIR")" "$(wp "$KB")" "$(wp "$CKPT")" \
+    "$action" "${PROJECT_REL:-}" "${PROJECT_DIR:-}" "$task" "$kind" "$path_native" "$purpose" "$until" "$create" <<'PY'
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+
+scope, data_dir, kb, ckpt = (Path(p) for p in sys.argv[1:5])
+action, project, project_dir, task, kind, path_arg, purpose, until, create_arg = sys.argv[5:]
+create = create_arg == "1"
+registry = data_dir / "temp-objects.tsv"
+PURPOSES = ("repos", "docs", "deliverables", "diagnostic-logs", "runtime",
+            "verification", "temp-tests", "temp-artifacts")
+
+
+def display(path):
+    p = Path(path)
+    try:
+        rel = p.resolve().relative_to(scope.resolve())
+        return rel.as_posix()
+    except (ValueError, OSError):
+        return str(p)
+
+
+def run_git(*args, cwd=None):
+    try:
+        return subprocess.run(["git", *args], cwd=cwd, text=True, encoding="utf-8",
+                              errors="replace", capture_output=True)
+    except OSError:
+        return subprocess.CompletedProcess(args, 127, "", "git unavailable")
+
+
+def index_projects():
+    index = kb / "facts" / "projects" / "INDEX.md"
+    if not index.is_file():
+        return []
+    rows, path_col, status_col = [], None, None
+    for line in index.read_text(encoding="utf-8-sig").splitlines():
+        if not line.startswith("|"):
+            continue
+        cols = [c.strip() for c in line.strip().strip("|").split("|")]
+        if path_col is None and "相对路径" in cols:
+            path_col = cols.index("相对路径")
+            status_col = cols.index("状态") if "状态" in cols else len(cols) - 1
+            continue
+        if path_col is None or len(cols) <= max(path_col, status_col):
+            continue
+        rel = cols[path_col].strip("`").strip()
+        status = cols[status_col].strip("`").strip()
+        if rel:
+            rows.append((rel, status))
+    return rows
+
+
+def project_path(rel):
+    if not rel or rel == ".":
+        return scope
+    candidate = Path(rel)
+    if (candidate.is_absolute() or "\\" in rel or ":" in rel
+            or any(part == ".." for part in candidate.parts)):
+        return None
+    resolved = (scope / candidate).resolve()
+    try:
+        resolved.relative_to(scope.resolve())
+    except ValueError:
+        return None
+    return resolved
+
+
+def binding(rel):
+    folder = kb / "facts" / "projects" / "bindings"
+    if not folder.is_dir():
+        return None, None, False
+    for item in folder.glob("*.md"):
+        fields = {}
+        for line in item.read_text(encoding="utf-8-sig").splitlines():
+            if ":" in line:
+                key, value = line.split(":", 1)
+                fields[key.strip()] = value.strip()
+        if fields.get("project_path") != rel:
+            continue
+        repo = fields.get("repo_path", "")
+        checkout = fields.get("checkout", "")
+        def absolute(value):
+            if not value:
+                return None
+            if value == ".":
+                return scope
+            candidate = Path(value)
+            return candidate if candidate.is_absolute() else scope / candidate
+        return absolute(repo), absolute(checkout), True
+    return None, None, False
+
+
+def read_rows():
+    if not registry.is_file():
+        return []
+    rows = []
+    for line in registry.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        while len(cols) < 8:
+            cols.append("")
+        rows.append(cols[:8])
+    return rows
+
+
+def write_rows(rows):
+    data_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n",
+                                     dir=data_dir, delete=False) as f:
+        f.write("# project\ttask\tkind\tpath\tpurpose\tuntil\tcreated\tstate\n")
+        for row in rows:
+            f.write("\t".join(row) + "\n")
+        temp_name = f.name
+    os.replace(temp_name, registry)
+
+
+def claimed_projects():
+    database = data_dir / "project-handoff.sqlite3"
+    if not database.is_file():
+        return set()
+    try:
+        db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+        try:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='claims'").fetchone():
+                return set()
+            return {row[0] for row in db.execute("SELECT project FROM claims")}
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+
+
+def active_anchors():
+    result = {}
+    folder = Path(ckpt)
+    if not folder.is_dir():
+        return result
+    for item in folder.glob("*.md"):
+        text = item.read_text(encoding="utf-8", errors="replace")
+        if re.search(r"^status:\s*ACTIVE\s*$", text, re.M) or not re.search(r"^status:", text, re.M):
+            result[item.stem] = text
+    return result
+
+
+def anchor_status(task):
+    """ACTIVE/CLOSED/None for a task id; None means absent or unreadable."""
+    if (not task or task in (".", "..")
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", task)):
+        return None
+    folder = Path(ckpt)
+    for path, legacy in ((folder / f"{task}.md", "ACTIVE"),
+                         (folder / "done" / f"{task}.md", None)):
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        match = re.search(r"^status:\s*(\S+)\s*$", text, re.M)
+        if match:
+            return match.group(1).upper()
+        if legacy:
+            return legacy
+        return None
+    return None
+
+
+def scope_certified():
+    marker = data_dir / ".skein-scope"
+    try:
+        owner = marker.read_text(encoding="utf-8-sig").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return False
+    if not owner:
+        return False
+    try:
+        return (os.path.normcase(os.path.realpath(owner))
+                == os.path.normcase(os.path.realpath(scope)))
+    except OSError:
+        return False
+
+
+def git_common_dir(path):
+    if not path or not Path(path).is_dir():
+        return None
+    result = run_git("rev-parse", "--path-format=absolute", "--git-common-dir",
+                     cwd=str(path))
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    common = Path(result.stdout.strip())
+    if not common.is_absolute():
+        common = Path(path) / common
+    try:
+        return os.path.normcase(os.path.realpath(common))
+    except OSError:
+        return None
+
+
+def is_git_root(path):
+    path = Path(path)
+    if not (path / ".git").exists():
+        return False
+    top = run_git("rev-parse", "--show-toplevel", cwd=str(path))
+    if top.returncode != 0 or not top.stdout.strip():
+        return False
+    try:
+        return (os.path.normcase(os.path.realpath(top.stdout.strip()))
+                == os.path.normcase(os.path.realpath(path)))
+    except OSError:
+        return False
+
+
+def known_repo(project):
+    """Single known repo: project dir, repos/.git, or the one repos/<name>."""
+    pdir = project_path(project)
+    if pdir is None:
+        return None
+    if is_git_root(pdir):
+        return pdir
+    repos = pdir / "repos"
+    if is_git_root(repos):
+        return repos
+    if not repos.is_dir():
+        return None
+    try:
+        children = sorted(item for item in repos.iterdir() if item.is_dir())
+    except OSError:
+        return None
+    roots = [item for item in children if is_git_root(item)]
+    if len(roots) == 1:
+        return roots[0]
+    return None
+
+
+def project_repo(project):
+    """Return (repo, ok, reason); no readable binding or repo means KEEP."""
+    repo, checkout, found = binding(project)
+    if found:
+        for candidate in (repo, checkout):
+            if candidate is not None and candidate.is_dir() and git_common_dir(candidate):
+                return candidate, True, ""
+        return None, False, "项目绑定仓不可读，无法核实 Git 归属"
+    known = known_repo(project)
+    if known is None:
+        return None, False, "项目没有可核对的 Git 检出"
+    return known, True, ""
+
+
+def nested_git_state(target):
+    """Return a KEEP reason when a temp directory contains a dirty/unreadable Git repo."""
+    if not target.is_dir():
+        return None
+    seen = 0
+    if (target / ".git").exists():
+        repos = [target]
+    else:
+        repos = []
+        try:
+            for marker in target.rglob(".git"):
+                if marker.parent == target:
+                    continue
+                repos.append(marker.parent)
+                seen += 1
+                if seen >= 20:
+                    break
+        except OSError:
+            return f"内嵌目录无法完整读取（{display(target)}）"
+    for repo in repos:
+        status = run_git("status", "--porcelain", "--untracked-files=normal", cwd=repo)
+        if status.returncode != 0:
+            return f"内嵌 Git 仓无法读取（{display(repo)}）"
+        if status.stdout.strip():
+            return f"内嵌 Git 仓有未提交或未跟踪文件（{display(repo)}）"
+    if repos:
+        return f"内含 Git 仓，需确认归属（{display(repos[0])}）"
+    return None
+
+
+def referenced_by_anchor(target, anchors, own_task):
+    value = str(target)
+    shown = display(target)
+    for anchor_task, text in anchors.items():
+        if value in text or shown in text:
+            if anchor_task == own_task:
+                return "任务仍在进行"
+            return f"其他任务引用（{anchor_task}）"
+    if target.is_dir():
+        count = 0
+        for item in target.rglob("*"):
+            count += 1
+            if count > 300:
+                break
+            item_value = str(item)
+            item_shown = display(item)
+            for anchor_task, text in anchors.items():
+                if item_value in text or item_shown in text:
+                    if anchor_task == own_task:
+                        return "任务仍在进行"
+                    return f"其他任务引用（{anchor_task}）"
+    return None
+
+
+def assess(row, claims):
+    proj, tid, object_kind, value = row[0], row[1], row[2], row[3]
+    if not scope_certified():
+        return "KEEP", "工作区归属未认证，不评估清理"
+    pdir = project_path(proj)
+    if pdir is None:
+        return "KEEP", "项目路径异常"
+    if not pdir.is_dir():
+        return "KEEP", "项目目录不存在"
+    if claims is None:
+        return "KEEP", "项目认领状态无法读取"
+    if proj in claims:
+        return "KEEP", "项目仍有会话占用"
+    owner = anchor_status(tid)
+    if owner == "ACTIVE":
+        return "KEEP", "所有者任务仍在进行"
+    if owner not in (None, "CLOSED"):
+        return "KEEP", f"任务状态 {owner}，保留"
+
+    anchors = active_anchors()
+    target = None if object_kind == "branch" else Path(value)
+    if target is not None and target.exists():
+        reference = referenced_by_anchor(target, anchors, tid)
+        if reference:
+            return "KEEP", reference
+
+    if object_kind in ("tests", "artifacts"):
+        if not target.exists():
+            return "MISSING", "实体已不存在，可核销"
+        nested = nested_git_state(target)
+        if nested:
+            return "KEEP", nested
+        try:
+            files = [p for p in target.rglob("*") if p.is_file()] if target.is_dir() else [target]
+        except OSError:
+            return "KEEP", f"目录内容无法完整读取（{display(target)}）"
+        if not files:
+            if owner != "CLOSED":
+                return "KEEP", "任务状态未确认，保留"
+            return "CANDIDATE", "空目录，需人工确认"
+        if object_kind == "artifacts":
+            return "KEEP", "未确认材料，保留待人工确认"
+        if owner != "CLOSED":
+            return "KEEP", "任务状态未确认，保留"
+        return "CANDIDATE", "含待回收材料，需人工确认"
+
+    repo, ok, reason = project_repo(proj)
+    if not ok:
+        return "KEEP", reason
+
+    if object_kind == "worktree":
+        target = Path(value)
+        if not target.exists():
+            return "MISSING", "工作树已不存在，可核销"
+        target_common = git_common_dir(target)
+        if target_common is None:
+            return "KEEP", "工作树 Git 归属无法核实"
+        repo_common = git_common_dir(repo)
+        if repo_common is None:
+            return "KEEP", "绑定仓 Git 归属无法核实"
+        if target_common != repo_common:
+            return "KEEP", "工作树 Git 归属与项目绑定仓不一致"
+        status = run_git("status", "--porcelain", cwd=str(target))
+        if status.returncode != 0:
+            return "KEEP", "工作树断链或无法读取"
+        if status.stdout.strip():
+            return "KEEP", "含未提交或未跟踪文件"
+        head = run_git("rev-parse", "HEAD", cwd=str(target))
+        repo_head = run_git("rev-parse", "HEAD", cwd=str(repo))
+        if head.returncode != 0 or repo_head.returncode != 0:
+            return "KEEP", "无法读取工作树或基线 HEAD"
+        merged = run_git("merge-base", "--is-ancestor", head.stdout.strip(),
+                         repo_head.stdout.strip(), cwd=str(repo))
+        if merged.returncode == 1:
+            return "KEEP", "含未合并提交"
+        if merged.returncode != 0:
+            return "KEEP", "无法核对合并状态"
+        if owner != "CLOSED":
+            return "KEEP", "任务状态未确认，保留"
+        return "CANDIDATE", "工作树内容已核对，可由创建工具移除"
+
+    if object_kind == "branch":
+        full_ref = f"refs/heads/{value}"
+        valid = run_git("check-ref-format", "--branch", value)
+        if valid.returncode != 0:
+            return "KEEP", "分支名异常，保留"
+        ref = run_git("show-ref", "--verify", "--quiet", full_ref, cwd=str(repo))
+        if ref.returncode == 1:
+            return "MISSING", "分支已不存在，可核销"
+        if ref.returncode != 0:
+            return "KEEP", "分支状态无法读取"
+        trees = run_git("worktree", "list", "--porcelain", cwd=str(repo))
+        if trees.returncode != 0:
+            return "KEEP", "无法核对分支的工作树占用"
+        needle = f"branch {full_ref}"
+        if any(line.strip() == needle for line in trees.stdout.splitlines()):
+            return "KEEP", "分支仍被工作树占用"
+        repo_head = run_git("rev-parse", "HEAD", cwd=str(repo))
+        if repo_head.returncode != 0:
+            return "KEEP", "无法读取基线 HEAD"
+        merged = run_git("merge-base", "--is-ancestor", full_ref,
+                         repo_head.stdout.strip(), cwd=str(repo))
+        if merged.returncode == 1:
+            return "KEEP", "含未合并提交"
+        if merged.returncode != 0:
+            return "KEEP", "无法核对合并状态"
+        if owner != "CLOSED":
+            return "KEEP", "任务状态未确认，保留"
+        return "CANDIDATE", "分支已合并，需人工确认"
+    return "KEEP", f"未知临时对象类型：{object_kind}"
+
+
+def show(rows, only_task=""):
+    claims = claimed_projects()
+    shown = 0
+    for row in rows:
+        if only_task and row[1] != only_task:
+            continue
+        if project and row[0] != project:
+            continue
+        verdict, reason = assess(row, claims)
+        print(f"TEMP\t{verdict}\t{row[2]}\t{display(row[3]) if row[2] != 'branch' else row[3]}\t{row[1]}\t{reason}")
+        shown += 1
+    # 统一扫描未登记的临时目录，帮助整理时发现上次遗漏。
+    known = {os.path.normcase(os.path.abspath(row[3])) for row in rows if row[2] in ("tests", "artifacts", "worktree")}
+    seen = set()
+    projects = [(project, project_path(project))] if project else index_projects()
+    for rel, _status in projects:
+        if project and rel != project:
+            continue
+        pdir = project_path(rel)
+        if pdir is None or not pdir.is_dir():
+            continue
+        for purpose, object_kind in (("temp-tests", "tests"), ("temp-artifacts", "artifacts"), ("temp-worktrees", "worktree")):
+            folder = pdir / purpose
+            if not folder.is_dir():
+                continue
+            for item in folder.glob("*"):
+                if not item.is_dir():
+                    continue
+                key = os.path.normcase(os.path.abspath(item))
+                if key in known or key in seen:
+                    continue
+                if only_task and only_task not in item.name:
+                    continue
+                seen.add(key)
+                print(f"TEMP\tUNREGISTERED\t{object_kind}\t{display(item)}\t-\t未登记，需确认任务归属后再处理")
+                shown += 1
+    if not shown:
+        print("TEMP: NONE")
+    return shown
+
+
+if action == "list":
+    show(read_rows(), task)
+    sys.exit(0)
+
+if action == "add":
+    if (not re.fullmatch(r"[A-Za-z0-9._-]+", task or "")
+            or task in (".", "..")):
+        sys.exit("[HANDOFF_GAP] 无效任务 ID")
+    if (Path(purpose).is_absolute()
+            or any(part == ".." for part in re.split(r"[\\/]+", purpose))):
+        sys.exit("[HANDOFF_GAP] --purpose 不允许路径穿越或绝对路径")
+    for label, value in (("--purpose", purpose), ("--until", until)):
+        if any(ch in value for ch in ("\t", "\n", "\r")):
+            sys.exit(f"[HANDOFF_GAP] {label} 不能包含制表符或换行")
+    slug = re.sub(r"[^a-z0-9]+", "-", (purpose or "").lower()).strip("-")
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug or ""):
+        sys.exit("[HANDOFF_GAP] 用途须用英文小写、数字和连字符（例如 online regression）")
+    if kind not in ("tests", "artifacts", "worktree", "branch"):
+        sys.exit("[HANDOFF_GAP] --kind 只支持 tests/artifacts/worktree/branch")
+    pdir = project_path(project)
+    if pdir is None or not pdir.is_dir():
+        sys.exit("[HANDOFF_GAP] 项目目录不存在")
+    if kind in ("tests", "artifacts"):
+        base = pdir / ("temp-tests" if kind == "tests" else "temp-artifacts")
+        target = Path(path_arg) if path_arg else base / f"{slug}-{task}"
+        if not target.is_absolute():
+            target = pdir / target
+        target = target.resolve()
+        base = base.resolve()
+        if target != base and base not in target.parents:
+            sys.exit(f"[HANDOFF_GAP] {kind} 路径须位于 {display(base)} 下")
+        if create:
+            target.mkdir(parents=True, exist_ok=True)
+        stored = str(target)
+    elif kind == "worktree":
+        if not path_arg:
+            sys.exit("[HANDOFF_GAP] worktree 需要 --path 指向实际工作树")
+        target = Path(path_arg)
+        if not target.is_absolute():
+            target = pdir / target
+        target = target.resolve()
+        if not target.is_dir():
+            sys.exit(f"[HANDOFF_GAP] 工作树目录不存在：{target}")
+        top = run_git("rev-parse", "--show-toplevel", cwd=target)
+        if top.returncode != 0 or Path(top.stdout.strip()).resolve() != target:
+            sys.exit(f"[HANDOFF_GAP] 不是有效的 Git 工作树根：{target}")
+        stored = str(target)
+    else:
+        if not path_arg:
+            sys.exit("[HANDOFF_GAP] branch 需要 --path 指定分支名")
+        repo, checkout, _found = binding(project)
+        repo = checkout if checkout and checkout.is_dir() else pdir
+        check = run_git("check-ref-format", "--branch", path_arg, cwd=repo)
+        if check.returncode != 0:
+            sys.exit("[HANDOFF_GAP] 无效分支名")
+        stored = path_arg
+    rows = read_rows()
+    if any(row[0] == project and row[1] == task and row[2] == kind and row[3] == stored for row in rows):
+        print(f"TEMP_EXISTS\t{kind}\t{display(stored) if kind != 'branch' else stored}")
+        sys.exit(0)
+    rows.append([project, task, kind, stored, purpose, until,
+                 datetime.now().astimezone().isoformat(timespec="seconds"), "OPEN"])
+    write_rows(rows)
+    print(f"TEMP_ADDED\t{kind}\t{display(stored) if kind != 'branch' else stored}")
+    sys.exit(0)
+
+if action == "drop":
+    if not task:
+        sys.exit("[HANDOFF_GAP] temp drop 需要 --task")
+    pdir = project_path(project)
+    if pdir is None:
+        sys.exit("[HANDOFF_GAP] 项目路径异常")
+    target = path_arg
+    rows_all = read_rows()
+    matches = []
+    for row in rows_all:
+        if row[0] != project or row[1] != task:
+            continue
+        same = row[3] == target
+        if not same and row[2] != "branch":
+            candidate = Path(target)
+            if not candidate.is_absolute():
+                candidate = pdir / candidate
+            same = os.path.normcase(os.path.abspath(row[3])) == os.path.normcase(os.path.abspath(candidate))
+        if same:
+            matches.append(row)
+    if not matches:
+        sys.exit("[HANDOFF_GAP] 未找到匹配的临时对象登记")
+    row = matches[0]
+    if row[2] == "branch":
+        repo, checkout = binding(project)
+        repo = checkout if checkout and checkout.is_dir() else pdir
+        ref = run_git("show-ref", "--verify", "--quiet", f"refs/heads/{row[3]}", cwd=repo)
+        if ref.returncode == 0:
+            sys.exit("[HANDOFF_GAP] 分支仍存在，不能销账；请先由 Git 移除分支")
+    else:
+        if Path(row[3]).exists():
+            sys.exit("[HANDOFF_GAP] 实体仍存在，不能销账；请先人工确认并移除")
+    write_rows([item for item in rows_all if item is not row])
+    print(f"TEMP_DROPPED\t{row[2]}\t{display(row[3]) if row[2] != 'branch' else row[3]}")
+    sys.exit(0)
+PY
 }
 
 # Return 0 for hits, 3 for an empty array, 1 for an invalid response.
@@ -1407,9 +2792,16 @@ except Exception:
 )
 
 project_catalog() {
-  local path status
+  local path status dir
   while IFS=$'\t' read -r path status; do
-    case "$status" in READY|PARTIAL) printf '%s\n' "$path" ;; esac
+    case "$status" in READY|PARTIAL) ;; *) continue ;; esac
+    case "/$path/" in
+      /./) dir="$SCOPE" ;;
+      *//*|*/../*|*/./*|*\\*|*:*) continue ;;
+      *) dir="$SCOPE/$path" ;;
+    esac
+    # 目录已失效的旧索引条目不再进入可接手列表。
+    [ -d "$dir" ] && printf '%s\n' "$path"
   done < <(project_index_rows "$KB/facts/projects/INDEX.md")
 }
 
@@ -1432,13 +2824,13 @@ project_handoff_parent() {
 
 registered_project_dir() {
   local project="$1" dir
-  grep -qxF -- "$project" < <(project_catalog) || gap "项目未登记为 READY 或 PARTIAL：$project"
+  grep -qxF -- "$project" < <(project_catalog) || gap "项目未登记为 READY 或 PARTIAL，或项目目录已不存在：$project"
   case "/$project/" in
     /./) printf '%s' "$SCOPE"; return ;;
     *//*|*/../*|*/./*|*\\*|*:*) gap "无效的工作区相对项目路径：$project" ;;
   esac
   dir="$(cd "$SCOPE/$project" && pwd -P)" || gap "项目目录不存在：$project"
-  [ "$dir" = "$SCOPE/$project" ] && is_repo_root "$dir" || gap "项目路径不指向登记的仓库根：$project"
+  [ "$dir" = "$SCOPE/$project" ] || gap "项目路径指向其他目录：$project"
   if [ -f "$dir/AGENTS.local.md" ] && ! independent_project_route "$dir"; then
     gap "项目独立路由归属无效：$project"
   fi
@@ -1446,12 +2838,12 @@ registered_project_dir() {
 }
 
 cmd_projects() {
-  local action="${1:-list}" project="" session="${SKEIN_SESSION_ID:-${CODEX_THREAD_ID:-}}" stopped="" takeover=0 py owner dir locks parent
+  local action="${1:-list}" project="" session="${SKEIN_SESSION_ID:-${CODEX_THREAD_ID:-}}" stopped="" takeover=0 py owner dir locks parent checkout="" bind_owner=""
   [ $# -eq 0 ] || shift
   case "$action" in
     list) ;;
     claim|release) [ $# -gt 0 ] || die "缺项目相对路径"; project="$1"; shift ;;
-    -h|--help) say '用法：skein-cli projects [list|claim <路径> [--takeover]|release <路径>] [--session <会话标识>] [--stopped <接手凭据>]'; return ;;
+    -h|--help) say '用法：skein-cli projects [list|claim <路径> [--checkout <目录>] [--takeover]|release <路径>] [--session <会话标识>] [--stopped <接手凭据>] [--workspace <工作区根>]'; return ;;
     *) die "未知项目操作：$action" ;;
   esac
   while [ $# -gt 0 ]; do
@@ -1459,15 +2851,28 @@ cmd_projects() {
       --session)  [ $# -ge 2 ] && [ -n "$2" ] || die "缺会话标识"; session="$2"; shift 2 ;;
       --stopped)  [ "$action" = release ] && [ $# -ge 2 ] && [ -n "$2" ] || die "--stopped 需要 release 及当前接手凭据"; stopped="$2"; shift 2 ;;
       --takeover) [ "$action" = claim ] || die "--takeover 仅用于 claim"; takeover=1; shift ;;
+      --checkout) [ "$action" = claim ] && [ $# -ge 2 ] || die "--checkout 仅用于 claim"; checkout="$2"; shift 2 ;;
+      --workspace) [ $# -ge 2 ] || die "缺 --workspace"; WS_OPT="$2"; shift 2 ;;
       *) die "未知参数：$1" ;;
     esac
   done
   load_route
-  [ "$PWD" -ef "$SCOPE" ] || gap "请在工作区根执行 projects"
+  if [ -n "$WS_OPT" ]; then
+    cd "$SCOPE" || gap "无法进入工作区根：$(wp "$SCOPE")"
+  else
+    [ "$PWD" -ef "$SCOPE" ] || gap "请在工作区根执行 projects"
+  fi
   parent="$(project_handoff_parent)"
   [ -z "$parent" ] || gap "当前项目由 $(wp "$parent") 统一登记接手，请从该工作区根执行 projects"
-  local catalog=() entry
+  local catalog=() entry missing
   while IFS= read -r entry; do catalog+=("$entry"); done < <(project_catalog | sort -u)
+  if [ "$action" = list ]; then
+    while IFS=$'\t' read -r missing _; do
+      [ -n "$missing" ] || continue
+      case "/$missing/" in /./) continue ;; esac
+      [ -d "$SCOPE/$missing" ] || say "MISSING_PROJECT\t$missing\t目录已不存在，不进入可接手列表"
+    done < <(project_index_rows "$KB/facts/projects/INDEX.md")
+  fi
   if [ "$action" = list ] && [ "${#catalog[@]}" -lt 2 ] && [ ! -f "$DATA_DIR/project-handoff.sqlite3" ]; then
     if [ "${#catalog[@]}" -eq 0 ]; then
       say 'PROJECT_HANDOFF: NO_REGISTERED'
@@ -1484,8 +2889,24 @@ cmd_projects() {
     [ -n "$session" ] || die "缺少稳定会话标识，请用 --session 或 SKEIN_SESSION_ID"
     if [ "$action" = claim ]; then
       dir="$(registered_project_dir "$project")" || return 1
-      if is_repo_root "$dir"; then
-        locks="$(check_bg_writers "$dir")" || gap "无法核对项目 Git 锁"
+      resolve_project "$project"
+      if [ -n "$checkout" ]; then
+        validate_checkout "$checkout" "$PROJECT_DIR" "${BOUND_REPO:-}"
+        checkout="$CHECKOUT_PATH"
+        if [ -z "$BOUND_REPO" ]; then
+          project_allows_checkout "$PROJECT_DIR" "$checkout" ||
+            gap "未绑定项目只接受项目目录或 repos/ 内的检出；外部仓请先运行 project-bind：$(wp "$checkout")"
+        fi
+        bind_owner="$(binding_checkout_owner "$checkout" "$PROJECT_REL" || true)"
+        [ -z "$bind_owner" ] || gap "检出目录已被项目 $bind_owner 绑定：$(wp "$checkout")"
+      else
+        project_workdir ""
+        checkout="$PROJECT_WORKDIR"
+        bind_owner="$(binding_checkout_owner "$checkout" "$PROJECT_REL" || true)"
+        [ -z "$bind_owner" ] || gap "检出目录已被项目 $bind_owner 绑定：$(wp "$checkout")"
+      fi
+      if is_repo_root "$checkout"; then
+        locks="$(check_bg_writers "$checkout")" || gap "无法核对项目 Git 锁"
         [ -z "$locks" ] || gap "项目仍有 Git 锁，请先核对写入状态：$project"
       fi
     elif [ -n "$stopped" ]; then
@@ -1506,7 +2927,8 @@ cmd_projects() {
   fi
   py="$(command -v python3 || command -v python || true)"
   [ -n "$py" ] || gap "项目接手需要 Python 3（含 sqlite3）"
-  SKEIN_HANDOFF_SESSION="$session" SKEIN_TAKEOVER="$takeover" "$py" -X utf8 - "$(wp "$DATA_DIR/project-handoff.sqlite3")" "$action" "$project" "$stopped" ${catalog[@]+"${catalog[@]}"} <<'PY'
+  SKEIN_HANDOFF_SESSION="$session" SKEIN_TAKEOVER="$takeover" SKEIN_HANDOFF_CHECKOUT="$checkout" \
+    "$py" -X utf8 - "$(wp "$DATA_DIR/project-handoff.sqlite3")" "$action" "$project" "$stopped" ${catalog[@]+"${catalog[@]}"} <<'PY'
 from contextlib import closing
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -1522,6 +2944,8 @@ def ensure_schema(db):
     cols = {row[1] for row in db.execute("PRAGMA table_info(claims)")}
     if "claimed_at" not in cols:
         db.execute("ALTER TABLE claims ADD COLUMN claimed_at TEXT")
+    if "checkout" not in cols:
+        db.execute("ALTER TABLE claims ADD COLUMN checkout TEXT")
 
 
 def format_age(iso_str):
@@ -1541,18 +2965,20 @@ def format_age(iso_str):
         return iso_str
 
 
-def handoff(database, action, project, stopped, catalog, owner, takeover):
+def handoff(database, action, project, stopped, catalog, owner, takeover, checkout):
     if action == "list":
         claims = {}
         if database.exists():
             with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claims'").fetchone():
                     cols = {row[1] for row in db.execute("PRAGMA table_info(claims)")}
-                    if "claimed_at" in cols:
-                        rows = db.execute("SELECT project, session, receipt, claimed_at FROM claims")
+                    fields = ["project", "session", "receipt", "claimed_at" if "claimed_at" in cols else "''"]
+                    if "checkout" in cols:
+                        fields.append("checkout")
                     else:
-                        rows = ((p, s, r, "") for p, s, r in db.execute("SELECT project, session, receipt FROM claims"))
-                    claims = {p: (s, r, t or "") for p, s, r, t in rows}
+                        fields.append("''")
+                    rows = db.execute("SELECT " + ", ".join(fields) + " FROM claims")
+                    claims = {row[0]: (row[1], row[2], row[3] or "", row[4] or "") for row in rows}
         count = sum(path in claims for path in catalog)
         if not catalog:
             print("PROJECT_HANDOFF: NO_REGISTERED")
@@ -1562,17 +2988,19 @@ def handoff(database, action, project, stopped, catalog, owner, takeover):
             state = "ALL_CLAIMED" if count == len(catalog) else "OPEN"
             print(f"PROJECT_HANDOFF: {state} ({count}/{len(catalog)})")
         for path in catalog:
-            if len(catalog) == 1 or path not in claims:
+            if path not in claims:
                 print(f"AVAILABLE\t{path}")
                 continue
-            session, receipt, claimed_at = claims[path]
+            session, receipt, claimed_at, claimed_checkout = claims[path]
             label = "OWNED" if session == owner else "CLAIMED"
-            print(f"{label}\t{path}\t{receipt}\t{format_age(claimed_at)}")
+            suffix = f"\t{claimed_checkout}" if claimed_checkout else ""
+            print(f"{label}\t{path}\t{receipt}\t{format_age(claimed_at)}{suffix}")
         # Surface ghost claims whose project left READY/PARTIAL so they can be released cleanly.
-        for path, (session, receipt, claimed_at) in sorted(claims.items()):
+        for path, (session, receipt, claimed_at, claimed_checkout) in sorted(claims.items()):
             if path not in catalog:
                 label = "OWNED_EXCLUDED" if session == owner else "CLAIMED_EXCLUDED"
-                print(f"{label}\t{path}\t{receipt}\t{format_age(claimed_at)}")
+                suffix = f"\t{claimed_checkout}" if claimed_checkout else ""
+                print(f"{label}\t{path}\t{receipt}\t{format_age(claimed_at)}{suffix}")
         return
 
     if action == "release" and not database.exists():
@@ -1587,15 +3015,23 @@ def handoff(database, action, project, stopped, catalog, owner, takeover):
             existing = db.execute("SELECT project FROM claims WHERE session = ?", (owner,)).fetchone()
             if existing and existing[0] != project:
                 raise ValueError(f"当前会话已接手 {existing[0]}")
+            if checkout:
+                other = db.execute("SELECT project FROM claims WHERE checkout = ? AND project != ?", (checkout, project)).fetchone()
+                if other:
+                    raise ValueError(f"检出目录已被项目 {other[0]} 的会话占用：{checkout}")
             now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if claim and claim[0] == owner:
                 receipt = claim[1]
-                db.execute("UPDATE claims SET claimed_at = COALESCE(claimed_at, ?) WHERE project = ?", (now_utc, project))
+                db.execute("UPDATE claims SET claimed_at = COALESCE(claimed_at, ?), checkout = COALESCE(?, checkout) WHERE project = ?",
+                           (now_utc, checkout or None, project))
             else:
                 receipt = secrets.token_hex(8)
                 db.execute("DELETE FROM claims WHERE project = ?", (project,))
-                db.execute("INSERT INTO claims (project, session, receipt, claimed_at) VALUES (?, ?, ?, ?)", (project, owner, receipt, now_utc))
+                db.execute("INSERT INTO claims (project, session, receipt, claimed_at, checkout) VALUES (?, ?, ?, ?, ?)",
+                           (project, owner, receipt, now_utc, checkout or None))
             result = f"OWNED\t{project}\t{receipt}"
+            if checkout:
+                result += f"\t{checkout}"
         else:
             if not claim or (stopped and claim[1] != stopped) or (not stopped and claim[0] != owner):
                 raise ValueError("接手记录已变更，或当前会话无权释放")
@@ -1609,34 +3045,68 @@ try:
     filename, action, project, stopped, *catalog = sys.argv[1:]
     session = os.environ.get("SKEIN_HANDOFF_SESSION", "")
     takeover = os.environ.get("SKEIN_TAKEOVER", "0") == "1"
+    checkout = os.environ.get("SKEIN_HANDOFF_CHECKOUT", "")
     owner = sha256(session.encode("utf-8")).hexdigest() if session else ""
-    handoff(Path(filename).resolve(), action, project, stopped, catalog, owner, takeover)
+    handoff(Path(filename).resolve(), action, project, stopped, catalog, owner, takeover, checkout)
 except (ValueError, OSError, sqlite3.Error) as exc:
     sys.exit(f"[HANDOFF_GAP] {exc}")
 PY
 }
 
 cmd_resume() {
-  load_route
-  local id="" full=0 project="" dir
+  reset_project_context
+  local id="" full=0 project="" checkout="" workspace="" dir
   while [ $# -gt 0 ]; do
     case "$1" in
-      --id) [ $# -ge 2 ] || die "缺 --id"; id="$2"; shift 2 ;;
+      --id|--task) [ $# -ge 2 ] || die "缺 --id"; id="$2"; shift 2 ;;
       --full) full=1; shift ;;
       --project) [ $# -ge 2 ] && [ -n "$2" ] || die "缺项目相对路径"; project="$2"; shift 2 ;;
+      --checkout) [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --checkout"; checkout="$2"; shift 2 ;;
+      --workspace) [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
       *) die "未知参数：$1" ;;
     esac
   done
-  if [ -n "$project" ]; then
-    [ "$PWD" -ef "$SCOPE" ] || gap "请在工作区根执行 resume --project"
-    dir="$(registered_project_dir "$project")" || return 1
-    cd "$dir"
-    load_route
+  [ -z "$workspace" ] || WS_OPT="$workspace"
+  load_route
+  if [ -z "$project" ] && [ -n "$WS_OPT" ]; then
+    cd "$SCOPE" || gap "无法进入工作区根：$(wp "$SCOPE")"
   fi
-  current_repo_info
+  if [ -n "$project" ]; then
+    resolve_project "$project"
+    # 独立子库保留自己的路由、检查点与知识库，由根入口转入后继续原流程。
+    if [ -f "$PROJECT_DIR/AGENTS.local.md" ] && independent_project_route "$PROJECT_DIR"; then
+      [ -z "$checkout" ] || gap "独立子库使用自身路由，不支持从父工作区指定 --checkout"
+      local args=()
+      [ -z "$id" ] || args+=(--id "$id")
+      [ "$full" -eq 0 ] || args+=(--full)
+      (
+        cd "$PROJECT_DIR" || exit 1
+        unset PROJECT_REL PROJECT_DIR PROJECT_BRIEF_NAME PROJECT_GIT_COMMON ANCHOR_MATCH_PROJECT SKEIN_REPO_DIR
+        WS_OPT="$PWD" cmd_resume "${args[@]}"
+      )
+      return
+    fi
+    apply_project_data_override
+    project_workdir "$checkout"
+    cd "$PROJECT_WORKDIR" || gap "无法进入项目工作目录：$(wp "$PROJECT_WORKDIR")"
+    SKEIN_REPO_DIR="$PROJECT_WORKDIR"
+    PROJECT_GIT_COMMON="${PROJECT_CHECKOUT_COMMON:-$PROJECT_GIT_COMMON}"
+    ANCHOR_MATCH_PROJECT=1
+    current_repo_info
+  else
+    if detect_project_for_path "${SKEIN_REPO_DIR:-$PWD}"; then
+      PROJECT_REL="$DETECTED_PROJECT"
+      case "/$PROJECT_REL/" in /./) PROJECT_DIR="$SCOPE" ;; *) PROJECT_DIR="$SCOPE/$PROJECT_REL" ;; esac
+      set_project_brief_name
+      apply_project_data_override
+      PROJECT_GIT_COMMON="$(git_common_dir "$PROJECT_DIR" 2>/dev/null || true)"
+      ANCHOR_MATCH_PROJECT=0
+    fi
+    current_repo_info
+  fi
 
   local root_inventory=0
-  if [ -z "$REPO" ] && [ -z "$project" ]; then
+  if [ -z "$REPO" ] && [ -z "$PROJECT_REL" ]; then
     workspace_inventory
     if [ "$PWD" -ef "$SCOPE" ]; then
       root_inventory=1
@@ -1672,14 +3142,40 @@ cmd_resume() {
     for i in "${!MATCHES[@]}"; do
       owner_label=""
       if [ "$root_inventory" -eq 1 ]; then owner_label="$(wp "${WS_OWNERS[i]}") | "; fi
+      if [ -n "$PROJECT_REL" ]; then
+        local _apath
+        _apath="$(kv "${MATCHES[i]}" repo_path || true)"
+        [ -z "$_apath" ] || owner_label="$(wp "$_apath") | "
+      fi
       age_tag="$(anchor_age_tag "${MATCHES[i]}")"
       say "- $(basename "${MATCHES[i]}" .md) | ${owner_label}${age_tag} | $(anchor_view goal "${MATCHES[i]}")"
     done
     return 0
   fi
+  if [ "${#MATCHES[@]}" -eq 1 ] && [ -n "$PROJECT_REL" ]; then
+    local _anchor_repo _current_checkout
+    _anchor_repo="$(kv "${MATCHES[0]}" repo_path || true)"
+    _current_checkout="$(wp "${REPO:-${PROJECT_WORKDIR:-$PWD}}")"
+    if [ -n "$_anchor_repo" ] && [ "$(wp "$_anchor_repo")" != "$_current_checkout" ]; then
+      say "[WARN_TASK_CHECKOUT] 任务记录的实际检出是 $(wp "$_anchor_repo")，本次接手目录是 $_current_checkout；未自动切回，避免把改动写到错误目录。"
+    fi
+  fi
   say "=== SKEIN RESUME PACKET ==="
   say "scope: $(wp "$SCOPE")"
   say "repo: ${REPO_REL:-.} ($(wp "${REPO:-$PWD}"))"
+  if [ -n "$PROJECT_REL" ]; then
+    say "project: $PROJECT_REL ($(wp "$PROJECT_DIR"))"
+    say "checkout: $(wp "${PROJECT_WORKDIR:-$PWD}")"
+    say ""
+    say "--- PROJECT_RESOURCES ---"
+    local _purpose _shown=0
+    for _purpose in $SKEIN_PURPOSES; do
+      [ -d "$PROJECT_DIR/$_purpose" ] || continue
+      say "- $_purpose/"
+      _shown=1
+    done
+    [ "$_shown" -eq 1 ] || say "- 尚未建立统一用途目录（可运行 project-new 或自行创建）"
+  fi
 
   if [ -n "$REPO" ]; then
     local bg
@@ -1693,7 +3189,8 @@ cmd_resume() {
     fi
   fi
 
-  local brief="$KB/facts/projects/${REPO_NAME}.md"
+  local brief_name="${PROJECT_BRIEF_NAME:-$REPO_NAME}"
+  local brief="$KB/facts/projects/${brief_name}.md"
   say ""
   if [ -f "$brief" ]; then
     say "--- PROJECT_BRIEF ($(wp "$brief")) ---"
@@ -1736,6 +3233,8 @@ cmd_resume() {
     git -C "$REPO" log -n 5 --oneline 2>/dev/null || say "(尚无提交)"
   else
     say "workspace_root_not_git: 汇总子仓与 worktrees 状态"
+    # --project 指向无检出项目时不会走上面的根枚举，这里补一次保证 WS_TREES 有内容。
+    [ "$root_inventory" -eq 1 ] || workspace_inventory
     workspace_subrepos_live
   fi
 
@@ -1776,6 +3275,7 @@ cmd_resume() {
 }
 
 cmd_wt_add() {
+  reset_project_context
   load_route
   current_repo_info
   [ -n "$REPO" ] || gap "当前目录不在 Git 仓内，无法创建 worktree"
@@ -1787,6 +3287,10 @@ cmd_wt_add() {
   local task_id
   task_id="wt-$(printf '%s\n%s' "$ORIGIN_REPO" "$task" | hash8)-${task##*/}"
   [ ! -e "$CKPT/done/$task_id.md" ] || gap "该工作树的任务已归档，请为新任务选择其他名称"
+  if detect_project_for_path "$ORIGIN_REPO"; then
+    PROJECT_REL="$DETECTED_PROJECT"
+    case "/$PROJECT_REL/" in /./) PROJECT_DIR="$SCOPE" ;; *) PROJECT_DIR="$SCOPE/$PROJECT_REL" ;; esac
+  fi
   mkdir -p "$wt_base"
   git -C "$REPO" worktree add -b "$branch" "$wt_dir" HEAD
   { sed '/^worktree_task_id:/d' "$LOCAL"; printf '\nworktree_task_id: %s\n' "$task_id"; } > "$wt_dir/AGENTS.local.md"
@@ -1797,10 +3301,13 @@ cmd_wt_add() {
     mkdir -p "$(dirname "$ex")"
     grep -qxF '/AGENTS.local.md' "$ex" 2>/dev/null || printf '\n/AGENTS.local.md\n' >> "$ex"
   fi
+  temp_register_row "${PROJECT_REL:-}" "$task_id" "worktree" "$(wp "$wt_dir")" "$task" "任务结束且工作树内容、分支均已核对"
+  temp_register_row "${PROJECT_REL:-}" "$task_id" "branch" "$branch" "$task" "任务结束且分支已合并或确认放弃"
   say "WT_READY dir=$(wp "$wt_dir") branch=$branch task_id=$task_id"
 }
 
 cmd_wt_clean() {
+  reset_project_context
   load_route
   current_repo_info
   [ -n "$REPO" ] || gap "当前目录不在 Git 仓内"
@@ -1814,24 +3321,50 @@ cmd_wt_clean() {
     gap "worktree 存在未提交改动，拒绝清理：$wt_dir"
   fi
   git -C "$REPO" worktree remove "$wt_dir"
+  temp_drop_exact "worktree" "$(wp "$wt_dir")" "${PROJECT_REL:-}" || true
   say "WT_REMOVED dir=$(wp "$wt_dir")"
   say "提示：并行协作结束后，请手动通过 skills-manager 卸载 agent-collab。"
 }
 
 cmd_check() {
-  local strict=0
+  reset_project_context
+  local strict=0 project="" checkout="" workspace=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --strict) strict=1; shift ;;
+      --strict)    strict=1; shift ;;
+      --project)   [ $# -ge 2 ] && [ -n "$2" ] || die "缺项目相对路径"; project="$2"; shift 2 ;;
+      --checkout)  [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --checkout"; checkout="$2"; shift 2 ;;
+      --workspace) [ $# -ge 2 ] && [ -n "$2" ] || die "缺 --workspace"; workspace="$2"; shift 2 ;;
       *) shift ;;
     esac
   done
 
+  [ -z "$workspace" ] || WS_OPT="$workspace"
   load_route
-  current_repo_info
+  if [ -n "$project" ]; then
+    resolve_project "$project"
+    apply_project_data_override
+    project_workdir "$checkout"
+    cd "$PROJECT_WORKDIR" || gap "无法进入项目工作目录：$(wp "$PROJECT_WORKDIR")"
+    SKEIN_REPO_DIR="$PROJECT_WORKDIR"
+    PROJECT_GIT_COMMON="${PROJECT_CHECKOUT_COMMON:-$PROJECT_GIT_COMMON}"
+    current_repo_info
+  else
+    if [ -n "$WS_OPT" ]; then cd "$SCOPE" || gap "无法进入工作区根"; fi
+    if detect_project_for_path "$PWD"; then
+      PROJECT_REL="$DETECTED_PROJECT"
+      case "/$PROJECT_REL/" in /./) PROJECT_DIR="$SCOPE" ;; *) PROJECT_DIR="$SCOPE/$PROJECT_REL" ;; esac
+      set_project_brief_name
+      apply_project_data_override
+      PROJECT_GIT_COMMON="$(git_common_dir "$PROJECT_DIR" 2>/dev/null || true)"
+    fi
+    current_repo_info
+  fi
   say "=== Skein v2 体检 ==="
   say "scope: $(wp "$SCOPE")"
   say "repo:  ${REPO_REL:-.} ($REPO_NAME)"
+  [ -z "$PROJECT_REL" ] || say "project: $PROJECT_REL ($(wp "$PROJECT_DIR"))"
+  [ -z "$PROJECT_REL" ] || say "checkout: $(wp "${PROJECT_WORKDIR:-$PWD}")"
 
   local fail=0 warn=0
   for k in scope data_dir checkpoints kb board worktree_root; do
@@ -1841,6 +3374,28 @@ cmd_check() {
       say "  [FAIL] 缺少路由键 $k"; fail=1
     fi
   done
+
+  if [ -n "$PROJECT_REL" ]; then
+    if [ -n "$BOUND_REPO" ] && [ -n "$BOUND_CHECKOUT" ]; then
+      if [ ! -d "$BOUND_CHECKOUT" ]; then
+        say "  [FAIL] 项目绑定的检出目录不存在：$(wp "$BOUND_CHECKOUT")"; fail=1
+      elif [ "$(git_common_dir "$BOUND_CHECKOUT" 2>/dev/null || true)" = "$(git_common_dir "$BOUND_REPO" 2>/dev/null || true)" ]; then
+        say "  [OK]   项目绑定检出与代码仓 Git 关联一致：$(wp "$BOUND_CHECKOUT")"
+      else
+        say "  [FAIL] 项目绑定检出与代码仓 Git 关联不一致：$(wp "$BOUND_CHECKOUT")"; fail=1
+      fi
+    elif is_repo_root "$PROJECT_DIR"; then
+      say "  [OK]   项目目录本身是 Git 仓：$(wp "$PROJECT_DIR")"
+    elif is_repo_root "$PROJECT_DIR/repos"; then
+      say "  [OK]   项目 repos/ 本身是 Git 仓：$(wp "$PROJECT_DIR/repos")"
+    elif [ "$(for _d in "$PROJECT_DIR"/repos/*/; do [ -d "$_d" ] && is_repo_root "${_d%/}" && printf x; done | wc -c | tr -d ' ')" -eq 1 ]; then
+      say "  [OK]   项目 repos/ 下只有一个 Git 仓，resume 可直接识别"
+    elif [ -n "$(find "$PROJECT_DIR/repos" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null)" ]; then
+      say "  [WARN] 项目 repos/ 下有代码仓但尚未绑定实际检出（project-bind）"; warn=1
+    else
+      say "  [INFO] 资料型项目，未绑定代码仓：$(wp "$PROJECT_DIR")"
+    fi
+  fi
 
   if [ -n "$DATA_DIR" ] && [ -f "$DATA_DIR/.skein-scope" ]; then
     say "  [OK]   数据目录归属标记 .skein-scope 存在"
@@ -1863,7 +3418,8 @@ cmd_check() {
   fi
 
   # P4 & P7: 校验当前项目档案；若处于非 Git 工作区根且已有子项目档案，与 resume 的 WORKSPACE_ROOT 行为保持一致
-  local brief="$KB/facts/projects/${REPO_NAME}.md"
+  local brief_name="${PROJECT_BRIEF_NAME:-$REPO_NAME}"
+  local brief="$KB/facts/projects/${brief_name}.md"
   if [ -f "$brief" ]; then
     local bst
     bst="$(sed -n 's/^- 状态：[[:space:]]*//p' "$brief" | head -n 1 | tr -d '\r')"
@@ -1925,6 +3481,12 @@ case "$SUB" in
   init)     cmd_init "$@" ;;
   organize) cmd_organize "$@" ;;
   projects) cmd_projects "$@" ;;
+  project-new)  cmd_project_new "$@" ;;
+  project-bind) cmd_project_bind "$@" ;;
+  temp)     cmd_temp "$@" ;;
+  temp-add) cmd_temp add "$@" ;;
+  temp-list) cmd_temp list "$@" ;;
+  temp-drop) cmd_temp drop "$@" ;;
   map)      cmd_map "$@" ;;
   mark)     cmd_mark "$@" ;;
   note)     cmd_note "$@" ;;
@@ -1936,20 +3498,26 @@ case "$SUB" in
   -v|--version) say "skein-cli $VERSION" ;;
   -h|--help|help)
     cat <<'EOF'
-skein-cli v2.1.1 — Skein 机械操作单命令封装层
+skein-cli v2.2.0 — Skein 机械操作单命令封装层
 
 子命令：
-  init       初始化工作区和项目索引；--plan 只预览项目及文件归属候选
-  organize   预览工作区或应用已确认的整理清单，已有库会刷新项目索引
-  projects   列出项目接手进度，认领或释放接手记录（projects --help）
-  map        刷新工作区顶层机械地图
-  mark       写前最小留痕（创建/复用任务锚点，更新用 note）
-  note       追加 1 行语义锚点（goal/constraint/decision/excluded/hypothesis/next）
-  close      关闭并归档已完成任务
-  resume     输出接手上下文包；--project 从工作区根选择项目，--full 展开完整锚点
-  wt-add     为并行子任务建独立 worktree 并复制路由
-  wt-clean   合并后安全清理 worktree（拒绝强制覆盖脏树）
-  check      体检路由、归属标记、最小档案与 ai-memory 连通性（--strict 将 WARN 视为失败）
+  init         初始化工作区；新空工作区默认建首项目与统一英文用途目录
+  organize     预览工作区或应用已确认的整理清单，已有库会刷新项目索引
+  project-new  按“工作区／项目／用途”建首项目或并排的新项目
+  project-bind 绑定项目与实际代码检出（只写私有库，不复制路由）
+  projects     列出项目接手进度，认领或释放接手记录（projects --help）
+  temp         临时对象登记、只读清理预览与销账（temp --help）
+  temp-add     登记任务临时对象（tests/artifacts/worktree/branch）
+  temp-list    只读列出临时对象与保留/可清理原因，不删除
+  temp-drop    实体已移除后销账（实体仍存在时拒绝）
+  map          刷新工作区顶层机械地图
+  mark         写前最小留痕（创建/复用任务锚点，更新用 note）
+  note         追加 1 行语义锚点（goal/constraint/decision/excluded/hypothesis/next）
+  close        关闭并归档已完成任务，并列出该任务临时对象
+  resume       输出接手上下文包；--workspace/--project/--checkout 绑定实际检出
+  wt-add       为并行子任务建独立 worktree 并复制路由
+  wt-clean     合并后安全清理 worktree（拒绝强制覆盖脏树）
+  check        体检路由、项目绑定、最小档案与 ai-memory 连通性（--strict 将 WARN 视为失败）
 EOF
     ;;
   *) die "未知子命令：$SUB（运行 skein-cli --help 查看用法）" ;;
