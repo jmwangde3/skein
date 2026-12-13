@@ -2948,7 +2948,7 @@ def ensure_schema(db):
         db.execute("ALTER TABLE claims ADD COLUMN checkout TEXT")
 
 
-def format_age(iso_str):
+def format_age(iso_str, *, review_project=None):
     if not iso_str:
         return "时间未知"
     try:
@@ -2960,6 +2960,8 @@ def format_age(iso_str):
             return f"{age // 60}分钟前"
         if age < 86400:
             return f"{age // 3600}小时前"
+        if review_project:
+            print(f"[REVIEW_CLAIM] {review_project} 已认领满 {age // 86400} 天，时长不代表离线。请核实原会话和后台写入，确认停写后再释放或接管。", file=sys.stderr)
         return f"{age // 86400}天前"
     except ValueError:
         return iso_str
@@ -2994,13 +2996,15 @@ def handoff(database, action, project, stopped, catalog, owner, takeover, checko
             session, receipt, claimed_at, claimed_checkout = claims[path]
             label = "OWNED" if session == owner else "CLAIMED"
             suffix = f"\t{claimed_checkout}" if claimed_checkout else ""
-            print(f"{label}\t{path}\t{receipt}\t{format_age(claimed_at)}{suffix}")
+            age = format_age(claimed_at, review_project=path if session != owner else None)
+            print(f"{label}\t{path}\t{receipt}\t{age}{suffix}")
         # Surface ghost claims whose project left READY/PARTIAL so they can be released cleanly.
         for path, (session, receipt, claimed_at, claimed_checkout) in sorted(claims.items()):
             if path not in catalog:
                 label = "OWNED_EXCLUDED" if session == owner else "CLAIMED_EXCLUDED"
                 suffix = f"\t{claimed_checkout}" if claimed_checkout else ""
-                print(f"{label}\t{path}\t{receipt}\t{format_age(claimed_at)}{suffix}")
+                age = format_age(claimed_at, review_project=path if session != owner else None)
+                print(f"{label}\t{path}\t{receipt}\t{age}{suffix}")
         return
 
     if action == "release" and not database.exists():

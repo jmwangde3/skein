@@ -113,6 +113,8 @@ bash install/install.sh --cli-only
 
 项目接手需要带 `sqlite3` 的 Python 3。登记留在工作区的私有数据目录，按会话标识去重；可传 `--session`，也可使用 `SKEIN_SESSION_ID` 或 Codex 的 `CODEX_THREAD_ID`。项目释放只变更接手归属，已有任务锚点照常保留。
 
+认领满 24 小时后，其他会话运行 `projects list` 会在标准错误中看到 `[REVIEW_CLAIM]`。认领时间无法说明最后一次写入时间，Skein 不会自动解锁。原会话可用 `skein-cli projects release <项目>` 归还项目。若原会话已结束且确认没有后台写入，可用 `skein-cli projects release <项目> --stopped <列表中的认领凭据>` 归还，或按接手流程核对现场后用 `--takeover` 接管。
+
 ### 整理工作区
 
 首次建库会列出项目候选、旧交接入口和待归类文件。已有工作区运行 `skein-cli organize` 可查看同样的清单。先确认项目边界，再用本机 JSON 清单写明文件实体的目标位置、需要清理的旧链接、需要建立的本地项目入口。
