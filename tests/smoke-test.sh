@@ -699,6 +699,26 @@ env -u SKEIN_SESSION_ID -u PASEO_AGENT_ID -u CODEX_THREAD_ID -u ANTIGRAVITY_CONV
   "$CLI" projects release SaveTool --workspace "$SAVE_WS" >/dev/null
 ok "PASEO_AGENT_ID 优先于底层引擎 ID，且支持 ANTIGRAVITY_CONVERSATION_ID"
 
+# close 在 Git 脏树下按有无 remote 输出 [REMINDER_UNCOMMITTED]，干净工作树不误报。
+CLOSE_WS="$TMP/close-ws"
+mkdir -p "$CLOSE_WS"
+git -C "$CLOSE_WS" init -q
+git -C "$CLOSE_WS" -c user.name=t -c user.email=t@local commit --allow-empty -q -m "init close-ws"
+"$CLI" init --workspace "$CLOSE_WS" --data "$DATA" >/dev/null
+git -C "$CLOSE_WS" add -A && git -C "$CLOSE_WS" -c user.name=t -c user.email=t@local commit -q -m "add skein rules"
+(cd "$CLOSE_WS" && "$CLI" mark --id c-clean --goal "干净关闭" --next "完成" >/dev/null)
+out_clean="$(cd "$CLOSE_WS" && "$CLI" close c-clean)"
+if grep -qF '[REMINDER_UNCOMMITTED]' <<< "$out_clean"; then fail "干净工作树不应输出未提交提醒"; fi
+echo "dirty" > "$CLOSE_WS/uncommitted.txt"
+(cd "$CLOSE_WS" && "$CLI" mark --id c-local --goal "纯本地脏树关闭" --next "快照" >/dev/null)
+out_local="$(cd "$CLOSE_WS" && "$CLI" close c-local)"
+grep -qF '[REMINDER_UNCOMMITTED]' <<< "$out_local" && grep -qF '纯本地无 remote 仓' <<< "$out_local" || fail "纯本地脏树关闭未提示本地快照"
+git -C "$CLOSE_WS" remote add origin "https://example.invalid/repo.git"
+(cd "$CLOSE_WS" && "$CLI" mark --id c-remote --goal "远端脏树关闭" --next "确认" >/dev/null)
+out_remote="$(cd "$CLOSE_WS" && "$CLI" close c-remote)"
+grep -qF '[REMINDER_UNCOMMITTED]' <<< "$out_remote" && grep -qF '已配置 remote：origin' <<< "$out_remote" || fail "有 remote 脏树关闭未提示确认"
+ok "close 按有无 remote 提示未提交改动，干净工作树静默放行"
+
 # 13. 技能 references 引用完整性校验（防止悬空引用）
 for sk in "$ROOT"/skills/*/SKILL.md; do
   dir="$(dirname "$sk")"

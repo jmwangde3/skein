@@ -184,7 +184,7 @@ skein-cli temp-add --workspace "<工作区根>" --project "<项目>" --task "<�
   --kind tests --purpose "online regression" --until "结果已归档"
 ```
 
-`temp-list` 只读列出临时对象，并给出“保留/可清理”的具体原因（未提交、未合并、仍被引用、会话占用等）；目录内嵌脏 Git 仓、被任务引用或未确认的 `temp-artifacts` 一律保持 KEEP。`close` 会在归档后列出该任务的临时对象。Skein **不自动删除**任何实体。用户确认并由 Git 或创建工具移除后，再用 `temp-drop` 销账；实体仍存在时 `temp-drop` 拒绝执行。
+`temp-list` 只读列出临时对象，并给出“保留/可清理”的具体原因（未提交、未合并、仍被引用、会话占用等）；目录内嵌脏 Git 仓、被任务引用或未确认的 `temp-artifacts` 一律保持 KEEP。`close` 会在归档后列出该任务的临时对象，并在当前 Git 工作树存在未提交改动时按有无 `remote` 输出 `[REMINDER_UNCOMMITTED]` 提醒（纯本地无 remote 仓建议收尾按限定文件做本地快照，有 remote 仓则向用户确认后再提交）。Skein **不自动删除**任何实体。用户确认并由 Git 或创建工具移除后，再用 `temp-drop` 销账；实体仍存在时 `temp-drop` 拒绝执行。
 
 ### 档二：按需选装（用不到就别装）
 

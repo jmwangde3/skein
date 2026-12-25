@@ -2016,6 +2016,23 @@ cmd_close() {
       say "提示：确认清单并核对未提交/未合并内容后，由你或创建工具移除；Skein 不自动删除。移除实体后运行 skein-cli temp-drop --task $id --path <路径> 销账。"
     fi
   fi
+  local git_dir="${SKEIN_REPO_DIR:-${PROJECT_WORKDIR:-${BOUND_REPO:-${PROJECT_DIR:-$PWD}}}}"
+  local git_top=""
+  if [ -d "$git_dir" ]; then
+    git_top="$(git -C "$git_dir" rev-parse --show-toplevel 2>/dev/null || true)"
+  fi
+  if [ -n "$git_top" ]; then
+    local dirty_count remotes
+    dirty_count="$(git -C "$git_top" status --porcelain 2>/dev/null | wc -l | tr -d '[:space:]')"
+    if [ "${dirty_count:-0}" -gt 0 ]; then
+      remotes="$(git -C "$git_top" remote 2>/dev/null | tr '\n' ',' | sed 's/,$//')"
+      if [ -z "$remotes" ]; then
+        say "[REMINDER_UNCOMMITTED] 工作树尚有 ${dirty_count} 项未提交改动（纯本地无 remote 仓）；若包含本轮确认保留的改动，请仅对本轮非敏感文件执行 git commit --only -- <文件> 做本地快照。"
+      else
+        say "[REMINDER_UNCOMMITTED] 工作树尚有 ${dirty_count} 项未提交改动（已配置 remote：${remotes}）；请向用户确认是否需要提交，切勿自动 push。"
+      fi
+    fi
+  fi
 }
 
 cmd_temp() {

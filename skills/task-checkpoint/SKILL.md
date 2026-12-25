@@ -31,7 +31,10 @@ description: 单 Agent 长任务日常留痕：写前最小记录与关键语义
 ## 收尾与归档
 
 - 阶段停下或用户说“先到这 / 明天继续”：更新一条 `--type next`，回复末尾附任务 ID 即可。
-- 任务彻底验收关闭：`skein-cli close <task_id>`。归档后会列出该任务的临时对象；Skein **不自动删除**。
+- 任务彻底验收关闭：`skein-cli close <task_id>`。归档后会列出该任务的临时对象与未提交提醒；Skein **不自动删除**实体。
+- **Git 收尾提交纪律（按是否有 `remote` 区分）**：
+  - **纯本地离线仓（`git remote` 为空）**：任务验收收尾或 `close` 前，若本轮改动了文件，直接仅对**本轮自己改动且确认保留的非敏感文件**做本地快照提交（`git add -- <限定文件> && git commit --only -m "<摘要>" -- <限定文件>`）；禁止盲目 `git add -A` 把历史脏文件、临时产物或密钥卷入。
+  - **有 `remote` 的工程仓**：默认不自动 `commit`、绝不自动 `push`；若 `close` 输出 `[REMINDER_UNCOMMITTED]`，主动向用户确认是否需要提交。
 - 创建临时分支、工作树、测试输入/输出或短期产物时，先登记用途、任务号和结束条件，再用 `temp-list` 只读核对：
   ```bash
   skein-cli temp-add --workspace "<工作区根>" --project "<项目>" --task "<任务>" \
