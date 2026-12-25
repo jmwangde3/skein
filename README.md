@@ -57,7 +57,7 @@ Skein v2 就是把这四样东西做成了 **1 个极轻的本地命令行小工
 
 * **不替代 Git**：版本回滚和分支管理依然靠 Git（文档/调研类项目也可以 1 秒 `git init` 纳入管理）。
 
-## 3. 安装准备（分 3 档，按需装）
+## 3. 安装准备（分 2 档，按需装）
 
 ### 档一：必装（约 3 分钟）
 
@@ -94,24 +94,15 @@ bash install/install.sh --cli-only
 
    * macOS / Linux：确保 `~/.local/bin` 在 `PATH` 中。
 
-### 档二：强烈推荐（让“突然断掉也能接上”更稳）
+### 跨会话接手与多项目入口
 
-* [**ai-memory**](https://github.com/akitaonrails/ai-memory)（Rust 单文件本地离线服务，默认不调外部 LLM、空闲 CPU 为 0%）：
-  它通过客户端 Hook 在后台静默记下你和 AI 刚聊过的排错过程，哪怕 A 还没来得及记小纸条就崩了，B 接手时 `skein-cli resume` 也能顺带拉出近期会话记录。
-
-  * **Codex 注意**：装完后进入交互式 `codex`，输入 `/hooks` 信任一次 `ai-memory` 的 8 条 hook 才会开始捕获。
-
-  * **QoderCN 注意**：国内版 QoderCN 读的是 `~/.qoder-cn/settings.json`（不是国际版 `~/.qoder/settings.json`），把 hook 配置合并进 `~/.qoder-cn/settings.json` 即可正常捕获。
-
-  * **TRAE CN 注意**：TRAE 不支持 CLI Hook，靠项目里的 `.trae/rules/project_rules.md` + `skein-cli` 正常读写同一套任务锚点与档案。
-
-若某工作区在 Windows 上遇到 hook 事件积压，可在其 `AGENTS.local.md` 中添加 `recover_on_resume: true`。默认只查询近期记录。开启后，每次接手会尝试一次 ai-memory 的全局补送，等待 3 秒，另留 1 秒强制停止宽限。GNU `timeout`（macOS 可用 `gtimeout`）缺失时跳过补送并提示。恢复不完整时仍可读取本地锚点和 Git 现场。`recent --json` 返回零条时自动尝试已安装的 `cass`。
+* **TRAE CN 注意**：TRAE 不支持 CLI Hook，靠项目里的 `.trae/rules/project_rules.md` + `skein-cli` 正常读写同一套任务锚点与档案。
 
 在非 Git 多仓根目录运行 `skein-cli resume` 会从登记子仓和 Git 注册的 worktree 中定位活跃任务。匹配一项时进入对应现场，匹配多项时仅列候选，选择后用 `skein-cli resume --id <ID>` 接手。已关闭的 ID 保留给原归档，新任务使用新 ID。
 
 项目接手从工作区根开始。建库前可用 `skein-cli init --plan` 预览已有仓库和待确认归属的文件。`skein-cli projects list` 显示 `SINGLE` 时，直接用 `skein-cli resume --project <列出的路径>` 恢复该项目。多项目列表显示可用项目及认领时长。选定可用项目后，先用 `resume --project <路径>` 核对现场，再用 `projects claim <路径>` 接手。需要换人时，确认原会话已停写并核对现场后，使用 `projects claim <路径> --takeover`。
 
-项目接手需要带 `sqlite3` 的 Python 3。登记留在工作区的私有数据目录，按会话标识去重；可传 `--session`，也可使用 `SKEIN_SESSION_ID` 或 Codex 的 `CODEX_THREAD_ID`。项目释放只变更接手归属，已有任务锚点照常保留。
+项目接手需要带 `sqlite3` 的 Python 3。登记留在工作区的私有数据目录，按会话标识去重；可传 `--session`，也可自动读取 `SKEIN_SESSION_ID`、Paseo 的 `PASEO_AGENT_ID`、Codex 的 `CODEX_THREAD_ID` 或 Antigravity 的 `ANTIGRAVITY_CONVERSATION_ID`（Paseo 优先于底层引擎 ID，便于会话内切换引擎时保持认领归属）。项目释放只变更接手归属，已有任务锚点照常保留。
 
 认领满 24 小时后，其他会话运行 `projects list` 会在标准错误中看到 `[REVIEW_CLAIM]`。认领时间无法说明最后一次写入时间，Skein 不会自动解锁。原会话可用 `skein-cli projects release <项目>` 归还项目。若原会话已结束且确认没有后台写入，可用 `skein-cli projects release <项目> --stopped <列表中的认领凭据>` 归还，或按接手流程核对现场后用 `--takeover` 接管。
 
@@ -195,11 +186,13 @@ skein-cli temp-add --workspace "<工作区根>" --project "<项目>" --task "<�
 
 `temp-list` 只读列出临时对象，并给出“保留/可清理”的具体原因（未提交、未合并、仍被引用、会话占用等）；目录内嵌脏 Git 仓、被任务引用或未确认的 `temp-artifacts` 一律保持 KEEP。`close` 会在归档后列出该任务的临时对象。Skein **不自动删除**任何实体。用户确认并由 Git 或创建工具移除后，再用 `temp-drop` 销账；实体仍存在时 `temp-drop` 拒绝执行。
 
-### 档三：按需选装（用不到就别装）
+### 档二：按需选装（用不到就别装）
 
 * [**kanban-md**](https://github.com/antopolskiy/kanban-md)：只有需要**两个 AI 并行认领任务**时才装，单文件纯 Markdown 看板，输出极省 token。
 
 * [**qmd**](https://github.com/tobi/qmd)：只有单个项目的知识库文档**超过 50 篇**、关键词搜不到时才装，做本地离线语义检索。
+
+* **cass**（可选）：若本机已安装本地会话日志索引工具 `cass`，`skein-cli resume` 会自动附带当前目录近期会话摘要；未安装时静默跳过，零额外开销。
 
 ## 4. 给项目建库（每个工作区只做一次）
 
@@ -254,7 +247,7 @@ skein-cli init --workspace "D:/work/老项目" --data "D:/skein-data" --adopt-ex
 | 日常干活 | 正常提需求 | AI 动第一笔代码前跑 1 条 `skein-cli mark` 留 3 行小纸条；推翻方案或排除死路时补 1 行 `note`，不写长篇日记 | 
 | 换个 AI 接着干 | 打开另一个 AI，只说“接手” | `skein-cli resume` 给出当前项目档案、Git 现场及任务简报。唯一任务直接恢复，多任务先选。`resume --full` 可展开完整锚点。 |
 | 原 AI 返场（A→B→A） | 回到 A，说：**“接手”** | A 同样重跑 `skein-cli resume`，不凭旧记忆盲做 | 
-| 查大项目历史资料 | 先打开 `kb-retrieval`，问：**“以前为什么定这个方案？”** | 按 索引 → 关键词 → `ai-memory` → `qmd` 顺序抽页，命中即停 | 
+| 查大项目历史资料 | 先打开 `kb-retrieval`，问：**“以前为什么定这个方案？”** | 按 索引 → 关键词 → `qmd` 顺序抽页，命中即停 | 
 | 两个 AI 同时干活 | 先打开 `agent-collab`，说：**“分成两个并行任务”** 或 **“你只读审查，A 负责改代码”** | 独立并行自动开独立目录/分支；实时配合锁定单写者 + 只读观察者；干完合并后提醒你关掉 `agent-collab` | 
 | 阶段结束 | 说：**“先到这，收尾”** 或 **“任务做完了，关掉”** | 更新下一步或跑 `skein-cli close` 归档任务 | 
 
@@ -270,14 +263,6 @@ skein-cli init --workspace "D:/work/老项目" --data "D:/skein-data" --adopt-ex
 
 ## 6. 常见问题怎么解决
 
-### Codex 装了 `ai-memory` 却不捕获？
-
-Codex 默认跳过未信任的非托管 hook。在已信任的项目目录打开交互式 `codex`，输入 `/hooks`，确认信任 `ai-memory` 的 8 条 hook 即可（每次改写 `hooks.json` 后需重新信任一次）。
-
-### QoderCN 不捕获？
-
-`ai-memory` 默认写的是国际版目录 `~/.qoder/settings.json`，而国内版 QoderCN 读的是 `~/.qoder-cn/settings.json`。把 hook 配置合并到 `~/.qoder-cn/settings.json` 即可。
-
 ### TRAE 终端提示找不到 `skein-cli`？
 
 确认已运行 `install\install.ps1 -CliOnly`（会在 `%USERPROFILE%\.local\bin` 生成纯 ASCII 的 `skein-cli.cmd`），并把 `%USERPROFILE%\.local\bin` 加入系统用户 `PATH`，然后重启 TRAE。
@@ -289,10 +274,6 @@ Codex 默认跳过未信任的非托管 hook。在已信任的项目目录打开
 ### 接手时看到 `[WARN_BG_ACTIVE]`？
 
 Git 报告当前工作树有索引锁，或两次采样之间文件仍在变化。先核查锁归属、进程和产物，冲突仍在时再决定是否等待。可选 Python 采样只检查 Git 状态前 30 项中的近期改动，忽略项和间歇写入仍需结合已知后台命令核对。
-
-### 新项目跑 `skein-cli check --strict` 会因为 `ai-memory` 没记录报错吗？
-
-不会。v2.0.4 已把新项目 `ai-memory` 返回 404 识别为正常的 `[INFO]`（尚未产生首次捕获记录），只有服务真正挂掉才会报 `[FAIL]`。
 
 ## 7. 文件都在哪 & 许可
 

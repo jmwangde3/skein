@@ -17,8 +17,7 @@ description: 大型复杂项目按需检索知识库、回读历史决策原文�
 
 1. **索引定位**：只读 `<kb>/INDEX.md`，定位到 1–2 个目标文件。
 2. **关键词直查**：`rg -n "<术语/错误码>" "$KB/facts" "$KB/decisions" "$KB/runbooks"`（跳过 `archive/` 与 `proposals/`）。
-3. **外部离线检索**：
-   - 若已装 `ai-memory`：`ai-memory search "<查询词>"`（默认 0 LLM，融合 FTS + 实体 + 链接）。
+3. **大库离线检索**：
    - 若文档超 50 篇且已装 `qmd`：`qmd search "<词>" -c skein-kb -n 5` → `qmd get <file>:<from>:<count>` → 模糊概念才用 `qmd vsearch`。
 
 **禁止**：整份 `cat` 长文件、一次拉回几十条结果、把 `projects/` 下所有子项目档案一起加载。

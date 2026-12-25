@@ -9,7 +9,7 @@ description: 跨 Agent 接手、返场（A→B→A）或冷启动上手时加载
 
 在**转出方 A 零准备**的前提下，拉齐所选项目的现场、核对 6 项可验收状态并接管。**返场方（A→B→A）严禁沿用旧对话记忆，必须重跑本流程。**
 
-**不做**：同会话断流/暂停后说「继续」的常规续写、日常写前留痕（`task-checkpoint`）、双人并发协作（`agent-collab`）、大知识库整理（`kb-retrieval`）。
+**不做**：同会话断流/暂停后说「继续」的常规续写、同一宿主会话内（如 Paseo）原地切换引擎且上下文未截断的轻聊续写、日常写前留痕（`task-checkpoint`）、双人并发协作（`agent-collab`）、大知识库整理（`kb-retrieval`）。若原地切换的摘要已出现截断标记（如 `[Earlier chat history omitted]`）且正在改代码，仍应先跑 `skein-cli resume` 核对锚点与 Git 现场。
 
 ## 接手三步（单命令优先）
 
@@ -26,13 +26,13 @@ skein-cli resume --workspace "<工作区根>" --project "<项目>" [--checkout "
   - 选定 `AVAILABLE` 项目 → `skein-cli resume --workspace "<根>" --project <相对路径> [--checkout "<检出>"]` 通过闸门后执行 `skein-cli projects claim <相对路径> --workspace "<根>" [--checkout "<检出>"]` 开工。
   - 用户明确要接手某个 `CLAIMED` 项目，且已确认原会话停止写入时，先用 `resume` 核对现场，通过下方两项闸门后执行 `projects claim <路径> --takeover`。
   - 仅在需手动归还项目时跑 `skein-cli projects release <路径>`（原会话不可用且只想释放不接管时用 `--stopped <凭据>`）。
-- 同一个会话连续使用同一个稳定会话标识。CLI 自动使用 `SKEIN_SESSION_ID` 或 Codex 的 `CODEX_THREAD_ID`。其他客户端可传 `--session <标识>`；没有客户端标识时，本次会话生成一次 UUID 并在后续 `projects` 调用中复用。在已登记的子项目目录发起接手时，从所属工作区根执行同一流程，只处理该子项目。
+- 同一个会话连续使用同一个稳定会话标识。CLI 自动按 `SKEIN_SESSION_ID` → `PASEO_AGENT_ID` → `CODEX_THREAD_ID` → `ANTIGRAVITY_CONVERSATION_ID` 取值（同一 Paseo 对话内切换引擎可保持 `OWNED`）。其他客户端可传 `--session <标识>`；没有客户端标识时，本次会话生成一次 UUID 并在后续 `projects` 调用中复用。在已登记的子项目目录发起接手时，从所属工作区根执行同一流程，只处理该子项目。
 
 1. **运行 1 条汇总命令**（禁止手动拼一串 git/目录查询）：
    ```bash
    skein-cli resume --workspace "<工作区根>" --project "<项目>" --checkout "<实际检出>"
    ```
-   它会自动输出：后台写入冲突检测、**仅当前项目**的最小档案、Git 实时现场、活跃任务锚点、以及 `ai-memory`（或备选日志工具）外部留痕摘要。项目档案名以根索引「档案」列为准（主项目可能是 `liam-fork.md`，不要求与目录同名）。
+   它会自动输出：后台写入冲突检测、**仅当前项目**的最小档案、Git 实时现场、活跃任务锚点（若本机安装了 `cass` 等本地日志索引工具，也会附带近期会话摘要）。项目档案名以根索引「档案」列为准（主项目可能是 `liam-fork.md`，不要求与目录同名）。
 
 2. **执行两项硬闸门判定**：
    - **工作目录判定**：`--checkout` 只接受已确认绑定，或项目目录 / `repos/` 内（含其 Git 工作树）的检出。选错仓、链路断开或两个写会话指向同一检出时，Skein 会报具体原因并停止。普通 `resume`/`mark` **不会**自动写绑定；外部仓先由用户确认并执行 `project-bind`。
@@ -42,7 +42,7 @@ skein-cli resume --workspace "<工作区根>" --project "<项目>" [--checkout "
    - **任务定位判定**：
      - `TASK_ANCHOR: SINGLE`（唯一未完任务）→ **直接恢复**，不要多问一句。
      - `TASK_ANCHOR: MULTIPLE`（多个未完任务）→ **列出清单请用户选择**，选定后执行 `skein-cli resume --id <ID>`。
-     - `TASK_ANCHOR: NONE`（A 未留锚点即中断）→ 结合当前项目最小档案 + Git 现场 + `ai-memory` 摘要（必要时仅重查中断前一小段未成结论的探索）重建现状。
+     - `TASK_ANCHOR: NONE`（A 未留锚点即中断）→ 结合当前项目最小档案 + Git 现场（以及可选的本地日志摘要，必要时仅重查中断前一小段未成结论的探索）重建现状。
 
 若简报提示 `[WARN_TASK_CHECKOUT]`，说明任务记录的实际检出与本次目录不同；不要静默切回主仓，先与用户确认实际写入目录。
 

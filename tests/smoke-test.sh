@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Skein 自动化冒烟测试（覆盖接手包完整性、老库收编、ai-memory 正常/失败显错与 BOM 校验）
+# Skein 自动化冒烟测试（覆盖接手包完整性、老库收编、跨会话认领与 BOM 校验）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -10,11 +10,10 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/skein-smoke.XXXXXX")"
 TMP="$(cd "$TMP" && pwd -P)"
 trap 'rm -rf "$TMP"' EXIT
 
-# Use local fixtures even when the workstation has a running capture service.
+# Use local fixtures even when the workstation has a local log indexer installed.
 mkdir -p "$TMP/mockbin"
-printf '#!/usr/bin/env bash\nprintf "[]\\n"\n' > "$TMP/mockbin/ai-memory"
 printf '#!/usr/bin/env bash\nprintf "[]\\n"\n' > "$TMP/mockbin/cass"
-chmod +x "$TMP/mockbin/ai-memory" "$TMP/mockbin/cass"
+chmod +x "$TMP/mockbin/cass"
 export PATH="$TMP/mockbin:$PATH"
 
 PASS=0
@@ -232,48 +231,9 @@ grep -q '只检查登录校验' <<< "$compact" && grep -q '审查入口' <<< "$c
 if grep -q '实现登录校验' <<< "$compact"; then fail "摘要返回旧目标"; fi
 ok "重复 mark 保留历史，简报选择最新目标与下一步"
 
-# 6. ai-memory recent 正常调用与失败显错（禁止静默吞错）
-MOCKBIN="$TMP/mockbin"
-mkdir -p "$MOCKBIN"
-cat > "$MOCKBIN/ai-memory" <<'EOF'
-#!/usr/bin/env bash
-if [ "${1:-}" = "recent" ]; then
-  [ "${2:-}" != "--json" ] || echo '[{"path":"sessions/mock-001.md","title":"sample","snippet":"done","updated_at":"2026-11-28T01:00:00Z"}]'
-  exit 0
-fi
-echo "unexpected args: $*" >&2
-exit 2
-EOF
-chmod +x "$MOCKBIN/ai-memory"
-res_am="$(cd "$WS/sub-alpha" && PATH="$MOCKBIN:$PATH" "$CLI" resume)"
-echo "$res_am" | grep -q "sessions/mock-001.md" || fail "resume 未正确调用 ai-memory recent"
-(cd "$WS/sub-alpha" && PATH="$MOCKBIN:$PATH" "$CLI" check --strict >/dev/null)
-
-cat > "$MOCKBIN/ai-memory" <<'EOF'
-#!/usr/bin/env bash
-echo 'INFO ai_memory_cli: ai-memory starting version="3.6.3"' >&2
-echo 'Error: GET /admin/recent: server returned 404 Not Found: {"error":"project '''sub-alpha''' not found in workspace '''default'''"}' >&2
-exit 1
-EOF
-chmod +x "$MOCKBIN/ai-memory"
-res_am_404="$(cd "$WS/sub-alpha" && PATH="$MOCKBIN:$PATH" "$CLI" resume)"
-echo "$res_am_404" | grep -q "尚未产生首次捕获记录" || fail "新项目 ai-memory 404 未优雅提示"
-(cd "$WS/sub-alpha" && PATH="$MOCKBIN:$PATH" "$CLI" check --strict >/dev/null)
-
-cat > "$MOCKBIN/ai-memory" <<'EOF'
-#!/usr/bin/env bash
-echo 'INFO ai_memory_cli: ai-memory starting version="3.6.3"' >&2
-echo "Error: connection refused" >&2
-exit 2
-EOF
-chmod +x "$MOCKBIN/ai-memory"
-res_am_err="$(cd "$WS/sub-alpha" && PATH="$MOCKBIN:$PATH" "$CLI" resume)"
-echo "$res_am_err" | grep -q "\[WARN_EXTERNAL_CAPTURE\]" || fail "ai-memory 真报错被静默吞掉"
-echo "$res_am_err" | grep -q "connection refused" || fail "ai-memory 未提取真实 Error 行"
-if (cd "$WS/sub-alpha" && PATH="$MOCKBIN:$PATH" "$CLI" check >/dev/null 2>&1); then
-  fail "ai-memory 真报错时 check 不应全绿"
-fi
-ok "ai-memory 三态（正常 / 新项目404放行 / 真报错显错）均通过"
+# 6. check --strict 正常放行（无外部常驻记忆服务依赖）
+(cd "$WS/sub-alpha" && "$CLI" check --strict >/dev/null)
+ok "无外部记忆服务依赖时 check --strict 正常通过"
 
 # Ensure long-running anchors stay short, while full history remains recoverable.
 for n in 1 2 3 4 5; do
@@ -435,69 +395,19 @@ grep -qF '[STALE_ANCHOR]' <<< "$legacy_age" || fail "旧格式未回退到 mtime
 cp "$TMP/anchor-before-age" "$anchor"
 ok "锚点按 updated_at 判断时效，旧格式回退到 mtime"
 
-# 20. 可选 probe_cmd 与 ai-memory 404 时自动降级 cass sessions
+# 20. 可选 probe_cmd 与可选 cass sessions 摘要
 printf '\nprobe_cmd: echo "PROBE_OK chrome=0"\n' >> "$WS/AGENTS.local.md"
-cat > "$TMP/mockbin/ai-memory" <<'EOF'
-#!/usr/bin/env bash
-echo 'Error: GET /admin/recent: server returned 404 Not Found' >&2
-exit 1
-EOF
 cat > "$TMP/mockbin/cass" <<'EOF'
 #!/usr/bin/env bash
 echo '{"sessions":[{"id":"cass-001","agent":"codex"}]}'
 exit 0
 EOF
-chmod +x "$TMP/mockbin/ai-memory" "$TMP/mockbin/cass"
+chmod +x "$TMP/mockbin/cass"
 res_fb="$(cd "$WS/sub-alpha" && "$CLI" resume)"
 grep -q 'PROBE_OK chrome=0' <<< "$res_fb" || fail "probe_cmd 未执行或未输出"
-grep -q 'EXTERNAL_CAPTURE_FALLBACK: cass' <<< "$res_fb" || fail "ai-memory 404 未降级 cass"
+grep -q 'EXTERNAL_CAPTURE: cass' <<< "$res_fb" || fail "cass sessions 摘要标题缺失"
 grep -q 'cass-001' <<< "$res_fb" || fail "cass sessions 输出缺失"
-ok "可选项目探针 probe_cmd 与 ai-memory 404 自动降级 cass 通过"
-
-# Successful calls may emit logs on stderr, including when the JSON array is empty.
-cat > "$TMP/mockbin/ai-memory" <<'EOF'
-#!/usr/bin/env bash
-set -eu
-case "$1" in
-  recent)
-    [ "$2" = --json ] || exit 7
-    echo 'INFO fixture log' >&2
-    printf '%s\n' "$FIXTURE_RECENT" ;;
-  recover)
-    [ "$2" = --json ] || exit 8
-    echo called >> "$FIXTURE_CALLS"
-    case "$FIXTURE_RECOVER" in
-      slow) sleep 12; touch "$FIXTURE_CALLS.finished"; echo '{}' ;;
-      fail) exit 9 ;;
-      offline) echo '{"reachable":false}' ;;
-      ok) echo '{"reachable":true,"spool_lock_busy":false,"spool_incomplete":false,"spool":{"remaining":0,"dropped":0},"journal_remaining":0}' ;;
-    esac ;;
-esac
-EOF
-export FIXTURE_CALLS="$TMP/recover-calls" FIXTURE_RECENT='[]' FIXTURE_RECOVER=ok
-empty="$(cd "$WS/sub-alpha" && "$CLI" resume)"
-grep -qF 'cass-001' <<< "$empty" || fail "空 JSON 数组未降级"
-[ ! -e "$FIXTURE_CALLS" ] || fail "默认调用了全局 recover"
-export FIXTURE_RECENT='[{"path":"fresh.md","title":"最新","snippet":"证据","updated_at":"2026-11-28"}]'
-hit="$(cd "$WS/sub-alpha" && "$CLI" resume)"
-grep -qF 'fresh.md' <<< "$hit" || fail "真实命中未显示"
-if grep -qE 'cass-001|INFO fixture log' <<< "$hit"; then fail "命中后误降级或日志混入正文"; fi
-ok "按 recent JSON 数组判空，stderr 不污染结果"
-
-printf '\nrecover_on_resume: true\n' >> "$WS/AGENTS.local.md"
-recovered="$(cd "$WS/sub-alpha" && "$CLI" resume)"
-if grep -q '缺少 GNU timeout' <<< "$recovered"; then
-  [ ! -e "$FIXTURE_CALLS" ] || fail "无限时工具时不应运行 recover"
-else
-  [ -s "$FIXTURE_CALLS" ] && ! grep -qF '[WARN_RECOVER]' <<< "$recovered" || fail "开启后补送未成功"
-  for outcome in fail offline slow; do
-    export FIXTURE_RECOVER="$outcome"
-    pkt="$(cd "$WS/sub-alpha" && "$CLI" resume)"
-    grep -qF '[WARN_RECOVER]' <<< "$pkt" && grep -qF 'fresh.md' <<< "$pkt" || fail "补送 $outcome 未报告滞后或丢失现场"
-    if [ "$outcome" = slow ] && [ -e "$FIXTURE_CALLS.finished" ]; then fail "接手等到慢 recover 结束"; fi
-  done
-fi
-ok "补送按工作区启用，失败/超时保留接手包"
+ok "可选项目探针 probe_cmd 与可选 cass sessions 摘要通过"
 # 26. v2.1.0 回归：单项目跳过锁（SINGLE）、--takeover 直接接管、EXCLUDED 幽灵占用清理与 v1 六列索引兼容
 V21_WS="$TMP/v21-ws"
 V21_DATA="$TMP/v21-data"
@@ -541,7 +451,7 @@ git -C "$V21_WS/p3" init -q && git -C "$V21_WS/p3" -c user.name=t -c user.email=
 grep -qF '| `p3` | `p3` | p3.md | TODO | - |' "$V21_IDX" || fail "刷新旧索引时状态列错位"
 ok "单项目跳过锁、--takeover 直接接管、EXCLUDED 幽灵占用清理与 v1 六列索引兼容通过"
 
-# 27. v2.1.1 回归：P1-P7（子仓ai-memory回退根捕获、scope_filter提示、check对齐非Git根、MULTIPLE含时间与[STALE]、close --help）
+# 27. v2.1.1 回归：close --help、容器根 check、scope_filter 提示、MULTIPLE 含时间与 [STALE]
 help_close="$("$CLI" close --help)"
 grep -qF '用法：skein-cli close <task_id>' <<< "$help_close" || fail "close --help 被当成任务 ID"
 
@@ -549,23 +459,6 @@ grep -qF '用法：skein-cli close <task_id>' <<< "$help_close" || fail "close -
 chk_root="$(cd "$WS" && "$CLI" check --strict)"
 if grep -qF 'PROJECT_BRIEF: MISSING' <<< "$chk_root"; then fail "容器根已有子仓档案却误报 MISSING"; fi
 grep -qF '已有' <<< "$chk_root" || fail "容器根 check 未识别子项目档案"
-
-# P1: 子仓 ai-memory 为空但容器根有捕获页 -> 自动提示并展示根捕获页
-cat > "$TMP/mockbin/ai-memory" <<'EOF'
-#!/usr/bin/env bash
-if [ "${1:-}" = "recent" ] && [ "${2:-}" = "--json" ]; then
-  case "$PWD" in
-    *sub-alpha) printf '[]\n' ;;
-    *) printf '[{"path":"sessions/root-001.md","title":"根会话","snippet":"根捕获证据","updated_at":"2026-12-06"}]\n' ;;
-  esac
-  exit 0
-fi
-exit 0
-EOF
-chmod +x "$TMP/mockbin/ai-memory"
-res_p1="$(cd "$WS/sub-alpha" && "$CLI" resume)"
-grep -qF '[HINT_WORKSPACE_CAPTURE]' <<< "$res_p1" || fail "子仓无捕获时未探测工作区根捕获页"
-grep -qF '根捕获证据' <<< "$res_p1" || fail "未输出工作区根捕获摘要"
 
 # P2 & P5: 子仓有 2 个任务、根有 1 个任务 -> 子仓 resume --project 提示另有 1 条其它作用域任务，且 MULTIPLE 含时间与 [STALE]
 (cd "$WS" && "$CLI" mark --id "root-only-1" --goal "根任务" --next "R1") >/dev/null
@@ -576,7 +469,7 @@ res_sub_multi="$(cd "$WS" && "$CLI" resume --project sub-alpha)"
 grep -qF 'scope_filter:' <<< "$res_sub_multi" || fail "子仓过滤未提示其它作用域任务数"
 grep -qF '[STALE]' <<< "$res_sub_multi" || fail "MULTIPLE 候选清单未标出 [STALE]"
 (cd "$WS" && "$CLI" close "root-only-1" && "$CLI" close "sub-a2") >/dev/null
-ok "P1-P7 回归（close --help / 容器根 check / 根捕获回退 / scope_filter / MULTIPLE 时效标记）通过"
+ok "回归（close --help / 容器根 check / scope_filter / MULTIPLE 时效标记）通过"
 
 # 28. v2.2.0 布局、显式工作区入口、Git 绑定与临时对象预览
 LAYOUT_WS="$TMP/布局工作区"
@@ -782,6 +675,29 @@ ok "project_data 精确键切换项目私有 checkpoints/kb，认领与索引仍
 [ "$(grep -c $'shared-1\tworktree\t' "$DATA/布局工作区/temp-objects.tsv")" -eq 2 ] ||
   fail "同名任务跨项目的临时对象被错误去重"
 ok "临时对象去重包含项目字段"
+
+# 会话标识优先级：PASEO_AGENT_ID 优先于底层引擎 ID（原地切引擎保持 OWNED），且独立支持 ANTIGRAVITY_CONVERSATION_ID。
+env -u SKEIN_SESSION_ID -u PASEO_AGENT_ID -u CODEX_THREAD_ID -u ANTIGRAVITY_CONVERSATION_ID \
+  PASEO_AGENT_ID="paseo-switch-1" CODEX_THREAD_ID="codex-thread-a" \
+  "$CLI" projects claim SaveTool --workspace "$SAVE_WS" --takeover >/dev/null
+env -u SKEIN_SESSION_ID -u PASEO_AGENT_ID -u CODEX_THREAD_ID -u ANTIGRAVITY_CONVERSATION_ID \
+  PASEO_AGENT_ID="paseo-switch-1" ANTIGRAVITY_CONVERSATION_ID="agy-conv-b" \
+  "$CLI" projects list --workspace "$SAVE_WS" | grep -qE $'^OWNED\tSaveTool\t' ||
+  fail "PASEO_AGENT_ID 未优先于底层引擎 ID，切引擎后丢失 OWNED"
+env -u SKEIN_SESSION_ID -u PASEO_AGENT_ID -u CODEX_THREAD_ID -u ANTIGRAVITY_CONVERSATION_ID \
+  PASEO_AGENT_ID="paseo-switch-1" ANTIGRAVITY_CONVERSATION_ID="agy-conv-b" \
+  "$CLI" projects release SaveTool --workspace "$SAVE_WS" >/dev/null
+env -u SKEIN_SESSION_ID -u PASEO_AGENT_ID -u CODEX_THREAD_ID -u ANTIGRAVITY_CONVERSATION_ID \
+  ANTIGRAVITY_CONVERSATION_ID="agy-solo-1" \
+  "$CLI" projects claim SaveTool --workspace "$SAVE_WS" >/dev/null
+env -u SKEIN_SESSION_ID -u PASEO_AGENT_ID -u CODEX_THREAD_ID -u ANTIGRAVITY_CONVERSATION_ID \
+  ANTIGRAVITY_CONVERSATION_ID="agy-solo-1" \
+  "$CLI" projects list --workspace "$SAVE_WS" | grep -qE $'^OWNED\tSaveTool\t' ||
+  fail "ANTIGRAVITY_CONVERSATION_ID 未自动识别为稳定会话标识"
+env -u SKEIN_SESSION_ID -u PASEO_AGENT_ID -u CODEX_THREAD_ID -u ANTIGRAVITY_CONVERSATION_ID \
+  ANTIGRAVITY_CONVERSATION_ID="agy-solo-1" \
+  "$CLI" projects release SaveTool --workspace "$SAVE_WS" >/dev/null
+ok "PASEO_AGENT_ID 优先于底层引擎 ID，且支持 ANTIGRAVITY_CONVERSATION_ID"
 
 # 13. 技能 references 引用完整性校验（防止悬空引用）
 for sk in "$ROOT"/skills/*/SKILL.md; do

@@ -7,11 +7,7 @@
    ```bash
    rg -n "<关键词>" "$KB/facts" "$KB/decisions" "$KB/runbooks"
    ```
-3. **`ai-memory` 检索（若已安装，默认 0 LLM）**：
-   ```bash
-   ai-memory search "<自然语言或术语>"
-   ```
-4. **`qmd` 混合检索（仅当文档 >50 篇或 >1MB 时启用）**：
+3. **`qmd` 混合检索（仅当文档 >50 篇或 >1MB 时启用）**：
    建集合必须用目录白名单，严禁 `**/*.md`：
    ```bash
    qmd collection add "$KB" --name skein-kb \

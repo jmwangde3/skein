@@ -47,6 +47,6 @@ description: 给新工作区建库、就地收编 v1 老库、为纳入范围的
 
 ## 完成标志
 
-- 在目标子仓内运行 `skein-cli check --strict` 全绿（含 `.skein-scope`、最小档案 `READY` 与 `ai-memory recent` 连通性）；从根目录可用 `skein-cli check --workspace "<根>" --project "<项目>" --strict`。
+- 在目标子仓内运行 `skein-cli check --strict` 全绿（含 `.skein-scope` 与最小档案 `READY`）；从根目录可用 `skein-cli check --workspace "<根>" --project "<项目>" --strict`。
 - 所有纳入范围的子项目在 `INDEX.md` 中均为 `READY`（或带明确缺口的 `PARTIAL`）且已提交进 `<kb>`
 - 回复末尾提醒用户：**通过 `skills-manager` 卸载 `skein-init`**

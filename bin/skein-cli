@@ -1394,8 +1394,7 @@ EOF
     project_register "$scaffolded" || true
   fi
 
-  local has_aimem="未安装" has_kanban="未安装" has_qmd="未安装"
-  command -v ai-memory >/dev/null 2>&1 && has_aimem="已就绪"
+  local has_kanban="未安装" has_qmd="未安装"
   command -v kanban-md >/dev/null 2>&1 && has_kanban="已就绪"
   command -v qmd >/dev/null 2>&1 && has_qmd="已就绪"
 
@@ -1403,7 +1402,7 @@ EOF
   say "路由：$(wp "$local_file")"
   say "数据：$(wp "$d")"
   [ -z "$scaffolded" ] || say "首项目：$(wp "$scope/$scaffolded")（工作区／项目／用途按需分层；代码仓放入 repos/ 或另行绑定）"
-  say "外部工具：ai-memory=$has_aimem | kanban-md=$has_kanban | qmd=$has_qmd"
+  say "外部工具：kanban-md=$has_kanban | qmd=$has_qmd"
   say "下一步：为确认纳入范围的活跃子仓写最小档案（≤2KB），然后跑 skein-cli check --strict 验收，建完即卸载 skein-init。"
 }
 
@@ -2640,116 +2639,12 @@ if action == "drop":
 PY
 }
 
-# Return 0 for hits, 3 for an empty array, 1 for an invalid response.
-recent_summary() {
-  local py rc
-  for py in python3 python; do
-    command -v "$py" >/dev/null 2>&1 || continue
-    rc=0
-    PYTHONIOENCODING=utf-8 "$py" - "$(wp "$1")" <<'PY' || rc=$?
-import json, sys
-try:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        hits = json.load(f)
-    if not isinstance(hits, list):
-        raise ValueError("expected list")
-    if any(not isinstance(hit, dict) or "path" not in hit for hit in hits[:10]):
-        raise ValueError("invalid recent entry")
-    for hit in hits[:10]:
-        print(str(hit["path"])[:240], str(hit.get("updated_at", ""))[:40])
-        print(str(hit.get("title", ""))[:160], str(hit.get("snippet", ""))[:240])
-except (OSError, ValueError, TypeError, KeyError):
-    sys.exit(4)
-sys.exit(0 if hits else 3)
-PY
-    case "$rc" in 0|3) return "$rc" ;; 4) return 1 ;; esac
-  done
-  # ai-memory guarantees an array on success. Preserve the optional-Python CLI.
-  local payload
-  payload="$(<"$1")"
-  case "${payload//[[:space:]]/}" in
-    '[]') return 3 ;;
-    \[\{*\}\]) printf '%.4096s\n' "$payload"; return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-recover_before_resume() {
-  [ "$(kv "$LOCAL" recover_on_resume || true)" = true ] || return 0
-  local limiter="" name rc=0 py
-  for name in timeout gtimeout; do
-    if command -v "$name" >/dev/null 2>&1 && "$name" --version 2>/dev/null | grep 'GNU coreutils' >/dev/null; then
-      limiter="$name"; break
-    fi
-  done
-  if [ -z "$limiter" ]; then
-    say "[WARN_RECOVER] 缺少 GNU timeout/gtimeout，已跳过自动补送；外部记录可能滞后"
-    return 0
-  fi
-  "$limiter" -k 1s 3s ai-memory recover --json > "$1" 2>/dev/null || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    say "[WARN_RECOVER] 补送未完成（退出码 $rc），外部记录可能滞后"
-    return 0
-  fi
-  for py in python3 python; do
-    command -v "$py" >/dev/null 2>&1 || continue
-    if ! "$py" - "$(wp "$1")" <<'PY' 2>/dev/null
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    r = json.load(f)
-ok = (r["reachable"] and not r["spool_lock_busy"] and not r["spool_incomplete"]
-      and not r["spool"]["remaining"] and not r["spool"]["dropped"]
-      and not r["journal_remaining"] and not r.get("journal_error"))
-sys.exit(0 if ok else 1)
-PY
-    then say "[WARN_RECOVER] 补送报告未确认全部完成，外部记录可能滞后"; fi
-    return 0
-  done
-  say "[WARN_RECOVER] 无 Python 解析补送报告，外部记录新鲜度未确认"
-}
-
-# Keep stderr out of successful JSON. The subshell owns and removes temp files.
+# Optional local session log lookup (cass) when installed.
 external_capture() (
   cd "${REPO:-$PWD}" || exit 1
-  local tmp rc=0
-  if command -v ai-memory >/dev/null 2>&1; then
-    tmp="$(mktemp -d)" || return 1
-    trap "$(printf 'rm -rf -- %q' "$tmp")" EXIT
-    recover_before_resume "$tmp/recover.json"
-    say "--- EXTERNAL_CAPTURE: ai-memory (recent) ---"
-    local aim_miss=0
-    if ai-memory recent --json > "$tmp/recent.json" 2>"$tmp/recent.err"; then
-      recent_summary "$tmp/recent.json" || rc=$?
-      case "$rc" in
-        0) return 0 ;;
-        3) aim_miss=1; say "(ai-memory 正常响应，当前项目暂无近期捕获页)" ;;
-        *) say "[WARN_EXTERNAL_CAPTURE] ai-memory recent 返回无效 JSON" ;;
-      esac
-    else
-      rc=$?
-      if grep -qiE '404 Not Found|not found in workspace' "$tmp/recent.err"; then
-        aim_miss=1
-        say "(ai-memory 服务在线，当前项目尚未产生首次捕获记录)"
-      else
-        say "[WARN_EXTERNAL_CAPTURE] ai-memory recent 执行失败（exit $rc）"
-        sed -n '1,5p' "$tmp/recent.err"
-      fi
-    fi
-    # P1: 若在子项目目录下未查到捕获页，自动探测工作区根（会话常在容器根启动）
-    if [ "$aim_miss" -eq 1 ] && [ -n "${SCOPE:-}" ] && [ ! "$PWD" -ef "$SCOPE" ]; then
-      local root_rc=0
-      if (cd "$SCOPE" && ai-memory recent --json > "$tmp/root_recent.json" 2>/dev/null); then
-        recent_summary "$tmp/root_recent.json" > "$tmp/root_summary.txt" || root_rc=$?
-        if [ "$root_rc" -eq 0 ] && [ -s "$tmp/root_summary.txt" ]; then
-          say "[HINT_WORKSPACE_CAPTURE] 当前子项目无独立捕获，但在工作区根（$(basename "$SCOPE")）发现近期捕获页："
-          cat "$tmp/root_summary.txt"
-          return 0
-        fi
-      fi
-    fi
-  fi
+  local rc=0
   if command -v cass >/dev/null 2>&1; then
-    say "--- EXTERNAL_CAPTURE_FALLBACK: cass (sessions) ---"
+    say "--- EXTERNAL_CAPTURE: cass (sessions) ---"
     local cass_out py=""
     if cass_out="$(cass sessions --workspace "$(wp "$PWD")" --json --limit 3 2>&1)"; then
       py="$(command -v python3 || command -v python || true)"
@@ -2786,7 +2681,7 @@ except Exception:
       rc=$?
       say "[WARN_CASS] cass sessions 执行失败（exit $rc）：$(printf '%s\n' "$cass_out" | sed -n '1p')"
     fi
-  elif ! command -v ai-memory >/dev/null 2>&1; then
+  else
     say "--- EXTERNAL_CAPTURE: none (仅依靠任务锚点 + Git 现场) ---"
   fi
 )
@@ -2838,7 +2733,7 @@ registered_project_dir() {
 }
 
 cmd_projects() {
-  local action="${1:-list}" project="" session="${SKEIN_SESSION_ID:-${CODEX_THREAD_ID:-}}" stopped="" takeover=0 py owner dir locks parent checkout="" bind_owner=""
+  local action="${1:-list}" project="" session="${SKEIN_SESSION_ID:-${PASEO_AGENT_ID:-${CODEX_THREAD_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}}}" stopped="" takeover=0 py owner dir locks parent checkout="" bind_owner=""
   [ $# -eq 0 ] || shift
   case "$action" in
     list) ;;
@@ -3244,7 +3139,7 @@ cmd_resume() {
 
   say ""
   if [ "${#MATCHES[@]}" -eq 0 ]; then
-    say "--- TASK_ANCHOR: NONE (无显式任务锚点，请结合 ai-memory/Git 现场重建) ---"
+    say "--- TASK_ANCHOR: NONE (无显式任务锚点，请结合项目档案与 Git 现场重建) ---"
   else
     say "--- TASK_ANCHOR: SINGLE ($(basename "${MATCHES[0]}" .md)) ---"
     anchor_freshness "${MATCHES[0]}"
@@ -3446,32 +3341,6 @@ cmd_check() {
     say "  [WARN] 当前子项目缺少最小档案（$(wp "$brief")），resume 将报 PROJECT_BRIEF: MISSING"; warn=1
   fi
 
-  # P3: 用 recent --json 区分“服务在线且有命中”与“服务在线但当前项目为空/404”
-  if command -v ai-memory >/dev/null 2>&1; then
-    local ctmp aim_rc=0 sum_rc=0
-    ctmp="$(mktemp -d)"
-    if (cd "${REPO:-$PWD}" && ai-memory recent --json > "$ctmp/r.json" 2>"$ctmp/r.err"); then
-      recent_summary "$ctmp/r.json" >/dev/null || sum_rc=$?
-      case "$sum_rc" in
-        0) say "  [OK]   外部捕获 ai-memory recent 正常响应（当前项目已有近期捕获页）" ;;
-        3) say "  [INFO] 外部捕获 ai-memory 服务在线，但当前项目暂无近期捕获页（若会话在工作区根运行，resume 会自动提示根捕获）" ;;
-        *) say "  [FAIL] 外部捕获 ai-memory recent 返回无效 JSON"; fail=1 ;;
-      esac
-    else
-      aim_rc=$?
-      if grep -qiE '404 Not Found|not found in workspace' "$ctmp/r.err"; then
-        say "  [INFO] 外部捕获 ai-memory 服务在线，当前项目尚未产生首次捕获记录（新项目正常）"
-      else
-        local err_line
-        err_line="$(grep -iE 'error|fail|refused|denied' "$ctmp/r.err" | head -n 1 || tail -n 1 "$ctmp/r.err")"
-        say "  [FAIL] 外部捕获 ai-memory recent 异常（exit $aim_rc）：$err_line"; fail=1
-      fi
-    fi
-    rm -rf "$ctmp"
-  else
-    say "  [INFO] 未检测到 ai-memory（仅使用任务锚点 + Git 现场）"
-  fi
-
   if [ "$strict" -eq 1 ] && [ "$warn" -ne 0 ]; then
     say "严格模式（--strict）未通过：请先消除上述 [WARN] 项。"
     exit 1
@@ -3521,7 +3390,7 @@ skein-cli v2.2.0 — Skein 机械操作单命令封装层
   resume       输出接手上下文包；--workspace/--project/--checkout 绑定实际检出
   wt-add       为并行子任务建独立 worktree 并复制路由
   wt-clean     合并后安全清理 worktree（拒绝强制覆盖脏树）
-  check        体检路由、项目绑定、最小档案与 ai-memory 连通性（--strict 将 WARN 视为失败）
+  check        体检路由、项目绑定与最小档案（--strict 将 WARN 视为失败）
 EOF
     ;;
   *) die "未知子命令：$SUB（运行 skein-cli --help 查看用法）" ;;

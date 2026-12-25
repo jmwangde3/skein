@@ -7,7 +7,7 @@
 v1 的核心教训在于让 Agent 自己承担了过多“记账员”工作：每次落盘或接手都要跑一串 bash、手写 10 节长检查点、自己核对 `rev`、每 4 分钟续租。这既消耗本职工作的上下文与轮次，又导致实测中 Agent 经常漏写检查点。
 
 v2 把职责一刀切开：
-- **外部工具（0 Agent token）**：负责静默会话捕获（`ai-memory` Hook，默认 0 LLM）、机械状态汇总（`skein-cli` 单命令）、并行锁与看板（`kanban-md`）、大库混合检索（`qmd`）。
+- **外部工具（0 Agent token）**：负责机械状态汇总与接手包生成（`skein-cli` 单命令）、并行锁与看板（`kanban-md`）、大库混合检索（`qmd`），并可选对接本地日志索引（`cass`）。
 - **Agent（极少高价值语义）**：只在第一次改文件前用 1 条 `skein-cli mark` 立目标，在决策/约束/排除方案拐点补 1 行 `skein-cli note`，接手时跑 1 条 `skein-cli resume` 核对 6 项可验收清单。
 
 ## 2. 为什么是 5 个 Skill，而不是 4 个
@@ -25,9 +25,9 @@ v2 拆分为严格互不重叠的 5 个 Skill，由人工通过 `skills-manager`
 
 不追求全量重放闲聊历史，而是以 **6 项可验收内容**（最后确认目标、变更约束、关键决定及理由、已排除方案、待验证假设、下一步）作为接手成功标准，并允许 B 重查中断前尚未形成结论的一小段探索。
 
-底座实现采用“主方案 + 无缝降级”双层架构：
-- **主方案**：`ai-memory`（Rust 单二进制，本地离线，默认 0 LLM，原生 Hook 覆盖 Claude Code / Codex / Antigravity / WorkBuddy）。日常仅开 Hook 捕获，**不常驻挂 MCP Server**，接手时通过 CLI 按需拉取，避免每轮工具定义 token 租金。
-- **降级方案**（若 Native Windows 实测不稳且不走 WSL2）：客户端轻量 Stop/PreCompact Hook 自动落盘 + `cass` 按需检索本地 `.jsonl` 会话日志。`skein-cli resume` 统一封装底层差异，上层 5 个 Skill 无需修改。
+底座实现保持极简零常驻：
+- **核心层**：`skein-cli` 任务锚点（`mark` / `note`）+ 项目最小档案 + Git 实时现场，不依赖常驻后台服务或外部记忆守护进程。
+- **可选日志层**：若本机安装了 `cass`，`skein-cli resume` 会顺带拉取该目录的近期本地 `.jsonl` 会话摘要，未安装时自动静默跳过。`skein-cli resume` 统一封装底层细节，上层 5 个 Skill 无需感知差异。
 
 ## 4. 中断冲突 vs 有意实时配合
 
